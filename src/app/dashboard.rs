@@ -644,19 +644,39 @@ impl App {
         });
     }
 
+    /// Picks by link (`Settings::select_camera`); a chosen camera that is unplugged stays chosen
+    /// and shows as not connected, so nothing else is used in its place.
     fn camera_picker(&mut self, ui: &mut Ui, id: &str) {
-        let cams = self.cam.cameras.clone();
-        if cams.is_empty() {
+        let cams = &self.cam.cameras;
+        if cams.is_empty() && self.s.camera_name.is_empty() {
             ui.label(RichText::new("No camera found").color(theme::MUTED));
             return;
         }
-        let mut i = (self.s.camera_index as usize).min(cams.len() - 1);
-        egui::ComboBox::from_id_salt(id).selected_text(cams[i].clone()).width(180.0).show_ui(ui, |ui| {
-            for (n, name) in cams.iter().enumerate() {
-                ui.selectable_value(&mut i, n, name);
+        // Two of one model share a name: numbered, so either can be picked.
+        let label = |n: usize| {
+            let name = &cams[n].name;
+            if cams.iter().filter(|c| c.name == *name).count() > 1 {
+                format!("{name} ({})", cams[..=n].iter().filter(|c| c.name == *name).count())
+            } else {
+                name.clone()
+            }
+        };
+        let current = cams.iter().position(|c| c.id == self.s.camera_id);
+        let shown = match current {
+            Some(n) => label(n),
+            None if self.s.camera_name.is_empty() => "Pick a camera".into(),
+            None => format!("{} (not connected)", self.s.camera_name),
+        };
+        let mut picked = current;
+        egui::ComboBox::from_id_salt(id).selected_text(shown).width(180.0).show_ui(ui, |ui| {
+            for n in 0..cams.len() {
+                ui.selectable_value(&mut picked, Some(n), label(n));
             }
         });
-        self.s.camera_index = i as u32;
+        if let Some(n) = picked.filter(|_| picked != current) {
+            let camera = cams[n].clone();
+            self.s.select_camera(&camera);
+        }
     }
 
     /// Home: tasks over side ideas in the right column, full height, each list scrolling inside

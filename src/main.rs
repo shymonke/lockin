@@ -166,7 +166,7 @@ fn diag_watch(secs: f64) {
     let names = config::position_names(&calibrations);
     let face = vision::FaceModel::load().expect("face model");
     let mesh = vision::MeshModel::load().expect("face mesh model");
-    let mut cam = camera::Camera::open(settings.camera_index).expect("open camera");
+    let mut cam = camera::Camera::open(&settings.camera_id).expect("open camera");
     let mut f = camera::Frame { width: 0, height: 0, bgra: Vec::new() };
     println!("{:?}, {} calibrated positions; {secs:.0} s", settings.camera_in_use(&cameras), calibrations.len());
     println!("{:>5}  {:<7} {:>6} {:>6} {:>6} {:>11} {:>11} {:>6} {:<6}  why · quality", "s", "label", "yaw", "pitch", "head↓", "at", "eyes px", "margin", "pos");
@@ -379,7 +379,7 @@ fn diag(images: &[String]) {
         let name = settings.camera_in_use(&cameras);
         println!("cameras: {cameras:?}; opening {name:?} ({} calibrated positions)", calibrations.len());
         let opened = Instant::now();
-        let mut cam = camera::Camera::open(settings.camera_index).expect("open camera");
+        let mut cam = camera::Camera::open(&settings.camera_id).expect("open camera");
         let mut f = camera::Frame { width: 0, height: 0, bgra: Vec::new() };
         let luma = |f: &camera::Frame| f.bgra.chunks_exact(4).map(|p| p[1] as u64).sum::<u64>() / (f.width * f.height).max(1) as u64;
         println!("warm-up (ms since open: mean brightness/255):");

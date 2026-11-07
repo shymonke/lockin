@@ -50,7 +50,7 @@ pub struct CamView {
     pub l1_ms: f32,
     pub l2: Option<(Objects, f32)>,
     pub error: Option<String>,
-    pub cameras: Vec<String>,
+    pub cameras: Vec<crate::camera::DeviceInfo>,
 }
 
 /// The calibration tour in progress.
@@ -77,12 +77,32 @@ impl CalState {
     }
 
     /// The tour ended (result or error), or never got going: the ball flies home, or isn't made.
+    /// Its clock is cancelled too, so the worker stops sampling at its next look and applies
+    /// nothing of it (`TourClock::cancelled`).
     fn end(&mut self) {
         if let Some(b) = self.ball.as_mut() {
+            b.clock().cancel();
             b.sampling_done();
         }
         self.tour = None;
         self.ball_pending = false;
+    }
+
+    /// Whether worker message `m` is the running tour's own result; the tour is then ended. Only
+    /// that ends one: a stopped tour's late result, or a camera error from the preview or
+    /// monitoring, never ends or fills a newer tour.
+    fn finish(&mut self, m: &vision::Msg) -> bool {
+        let (tour, kind) = match m {
+            vision::Msg::Calibrated(tour, _) => (*tour, TourKind::Calibrate),
+            vision::Msg::Checked { tour, .. } => (*tour, TourKind::Check),
+            vision::Msg::Anchored(tour, _) => (*tour, TourKind::Anchor),
+            _ => return false,
+        };
+        let current = self.is_current(tour, kind);
+        if current {
+            self.end();
+        }
+        current
     }
 
     /// A worker message about tour `tour` of `kind` belongs to the tour running now.
@@ -130,7 +150,7 @@ pub struct App {
     block_anchored: bool,
     /// Last re-centring result, for the dashboard.
     anchor: Option<Result<vision::Anchor, String>>,
-    cam_running: Option<(u32, f64)>,
+    cam_running: Option<(String, f64)>,
     screen_running: bool,
     policy_live: bool,
     pub cam: CamView,
@@ -161,7 +181,7 @@ pub struct App {
     /// Latest camera frame and its overlay, for the main window's preview.
     preview: PreviewSlot,
     first_tick: bool,
-    preview_cam: Option<u32>,
+    preview_cam: Option<String>,
     seed: u64,
     /// Idle fold of the timer bar into the status ball.
     pub fold: crate::fold::Fold,
@@ -282,7 +302,8 @@ impl App {
             demo: None,
             root_hwnd: 0,
         };
-        // Settings changed here (camera re-found by name, old calibrations claimed) save as usual.
+        // Settings changed here (an older choice carried over to its link, old calibrations
+        // claimed) save as usual.
         app.s.adopt_cameras(&app.cam.cameras);
         app.send_calibrations();
         app.sync_phone_link();
@@ -442,10 +463,10 @@ impl App {
         }
     }
 
-    /// Name of the camera `Camera::open(camera_index)` opens: empty when that one isn't connected
-    /// (it then fails rather than opening another), so no other camera's positions are used.
+    /// Name of the chosen camera while it is connected (the one `Camera::open(camera_id)` opens),
+    /// else empty, so no other camera's positions are used or replaced.
     fn camera_name(&self) -> String {
-        self.cam.cameras.get(self.s.camera_index as usize).cloned().unwrap_or_default()
+        self.s.camera_in_use(&self.cam.cameras).to_owned()
     }
 
     /// The vision worker judges against the camera in use's positions only.
@@ -509,7 +530,7 @@ impl App {
             match step {
                 crate::ball::Step::StartSampling => {
                     if let Some(kind) = self.cal.tour {
-                        let _ = self.vision.send(vision::Cmd::Tour { tour: self.cal.id, camera: self.s.camera_index, kind, clock: clock.clone() });
+                        let _ = self.vision.send(vision::Cmd::Tour { tour: self.cal.id, camera: self.s.camera_id.clone(), kind, clock: clock.clone() });
                     }
                 }
                 crate::ball::Step::Abandoned(why) => {
@@ -573,13 +594,8 @@ impl App {
         if self.s.overlay_click_through != self.click_through {
             self.set_click_through(self.s.overlay_click_through, ctx);
         }
-        if new.camera_index != old.camera_index {
+        if new.camera_id != old.camera_id {
             self.cam.error = None;
-            // Kept when the selection isn't connected, so it is picked again when it comes back.
-            let name = self.camera_name();
-            if !name.is_empty() {
-                self.s.camera_name = name;
-            }
             self.send_calibrations();
         }
         if new.keybinds != old.keybinds {
@@ -803,6 +819,8 @@ impl App {
 
         let mut actions = Vec::new();
         while let Ok(m) = self.vision_rx.try_recv() {
+            // A late result of a tour already given up (stopped, timed out) is dropped.
+            let finished = self.cal.finish(&m);
             match m {
                 vision::Msg::Obs { obs, face, eyes, gaze, l1_ms, l2 } => {
                     self.cam.error = None;
@@ -826,28 +844,24 @@ impl App {
                         }
                     }
                 }
-                vision::Msg::Calibrated(tour, result) => {
-                    // A late result of a tour already given up (stopped, timed out) is dropped.
-                    if !self.cal.is_current(tour, TourKind::Calibrate) {
+                vision::Msg::Calibrated(_, result) => {
+                    if !finished {
                         continue;
                     }
-                    self.end_tour();
                     self.cal_done += 1;
                     self.cal_result = Some(result.and_then(|t| self.save_tour(t)));
                 }
-                vision::Msg::Checked { tour, steps, error } => {
-                    if !self.cal.is_current(tour, TourKind::Check) {
+                vision::Msg::Checked { steps, error, .. } => {
+                    if !finished {
                         continue;
                     }
-                    self.end_tour();
                     self.check = Some((steps, error));
                     self.check_done += 1;
                 }
-                vision::Msg::Anchored(tour, result) => {
-                    if !self.cal.is_current(tour, TourKind::Anchor) {
+                vision::Msg::Anchored(_, result) => {
+                    if !finished {
                         continue;
                     }
-                    self.end_tour();
                     if result.as_ref().is_ok_and(|a| a.recalibrate) {
                         self.info(
                             copy::Line {
@@ -867,11 +881,9 @@ impl App {
                         }
                     }
                 }
+                // Preview or monitoring status. A tour's own failure comes as its result, with
+                // its number (`CalState::finish`), so this never ends a tour.
                 vision::Msg::Error(e) => {
-                    if let Some(kind) = self.cal.tour {
-                        self.tour_failed(kind, e.clone());
-                    }
-                    self.end_tour();
                     self.cam.error = Some(e);
                 }
             }
@@ -1000,10 +1012,11 @@ impl App {
         // keeps the camera running even while the screen step hides the window: closing it there
         // and reopening it for sampling fed the step dark warm-up frames.
         let dash_open = self.dash.is_visible();
-        let want_preview = ((dash_open && self.s.camera_enabled) || self.cal.tour.is_some()).then_some(self.s.camera_index);
-        if want_preview != self.preview_cam {
-            let _ = self.vision.send(vision::Cmd::Preview(want_preview));
-            self.preview_cam = want_preview;
+        let want_preview = (dash_open && self.s.camera_enabled) || self.cal.tour.is_some();
+        if want_preview.then_some(&self.s.camera_id) != self.preview_cam.as_ref() {
+            let camera = want_preview.then(|| self.s.camera_id.clone());
+            let _ = self.vision.send(vision::Cmd::Preview(camera.clone()));
+            self.preview_cam = camera;
         }
 
         // Repaint cadence: animation only while an alert card is up, else often enough for the clocks.
@@ -1030,9 +1043,10 @@ impl App {
             CameraMode::Always => 0.5,
             CameraMode::Interval => self.s.check_interval_secs.max(1) as f64,
         };
-        let want = want_cam.then_some((self.s.camera_index, interval));
-        if want != self.cam_running {
-            let _ = self.vision.send(match want {
+        let want = want_cam.then_some((self.s.camera_id.as_str(), interval));
+        if want != self.cam_running.as_ref().map(|(camera, i)| (camera.as_str(), *i)) {
+            let want = want.map(|(camera, i)| (camera.to_owned(), i));
+            let _ = self.vision.send(match want.clone() {
                 Some((camera, interval)) => vision::Cmd::Start { camera, interval },
                 None => vision::Cmd::Stop,
             });
@@ -1060,7 +1074,7 @@ impl App {
     }
 }
 
-fn list_cameras() -> Vec<String> {
+fn list_cameras() -> Vec<crate::camera::DeviceInfo> {
     let _ = crate::camera::startup();
     crate::camera::list()
 }
@@ -1074,7 +1088,7 @@ struct Reacts {
     down_is_book: bool,
     durations: [u32; 3],
     click_through: bool,
-    camera_index: u32,
+    camera_id: String,
     keybinds: crate::hotkeys::Keybinds,
     launch_at_startup: bool,
     phone: (bool, u16),
@@ -1087,7 +1101,7 @@ impl Reacts {
             down_is_book: s.down_is_book,
             durations: [s.focus_min, s.short_break_min, s.long_break_min],
             click_through: s.overlay_click_through,
-            camera_index: s.camera_index,
+            camera_id: s.camera_id.clone(),
             keybinds: s.keybinds.clone(),
             launch_at_startup: s.launch_at_startup,
             phone: (s.phone_link, s.phone_link_port),
@@ -1116,5 +1130,36 @@ mod tests {
         assert_ne!(cal.id, first);
         assert!(!cal.is_current(first, TourKind::Calibrate), "the old result doesn't end or fill the new tour");
         assert!(cal.is_current(cal.id, TourKind::Calibrate));
+    }
+
+    #[test]
+    fn camera_errors_and_old_results_never_end_a_newer_tour_and_an_ended_tour_stops_its_clock() {
+        use egui::{pos2, vec2, Color32, Rect, Vec2};
+        let ball = || crate::ball::Ball::new(crate::ball::TOUR, pos2(0.0, 0.0), Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0)), Vec2::ZERO, 1.0, Color32::BLACK, Color32::WHITE);
+        let mut cal = CalState::default();
+        assert!(cal.begin(TourKind::Calibrate));
+        let first = cal.id;
+        cal.end();
+        assert!(cal.begin(TourKind::Calibrate));
+        cal.ball = Some(ball());
+        let clock = cal.ball.as_ref().unwrap().clock();
+        // The preview failed just before the new tour asked for the camera, and the stopped
+        // tour's result came in late: the new tour runs on, its clock free to start.
+        assert!(!cal.finish(&vision::Msg::Error("Camera unavailable: the selected camera is not connected".into())));
+        assert!(!cal.finish(&vision::Msg::Calibrated(first, Err("Stopped".into()))));
+        assert!(!cal.finish(&vision::Msg::Checked { tour: cal.id, steps: Vec::new(), error: None }), "another kind's result");
+        assert!(cal.tour == Some(TourKind::Calibrate) && !clock.cancelled());
+        assert!(clock.start_at(std::time::Instant::now()));
+        // Its own result ends it, and its clock: the worker stops and applies nothing more.
+        assert!(cal.finish(&vision::Msg::Calibrated(cal.id, Err("Face not seen".into()))));
+        assert!(cal.tour.is_none() && clock.cancelled());
+        assert!(!cal.finish(&vision::Msg::Calibrated(cal.id, Err("again".into()))), "ended once");
+        // Ended before the worker began sampling: its clock never starts.
+        cal.ball = None;
+        assert!(cal.begin(TourKind::Check));
+        cal.ball = Some(ball());
+        let clock = cal.ball.as_ref().unwrap().clock();
+        cal.end();
+        assert!(clock.cancelled() && !clock.start_at(std::time::Instant::now()));
     }
 }

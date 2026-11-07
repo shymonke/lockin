@@ -79,13 +79,23 @@ impl<S: Shutdown> Drop for ShutdownOnDrop<S> {
     }
 }
 
-/// The device at `index` in the enumeration, never another one: opening a different camera than
-/// the one selected would judge the user against the wrong camera's calibration.
-fn selected<T>(devs: &[T], index: u32) -> Result<&T> {
-    devs.get(index as usize).ok_or_else(|| {
+/// A connected camera: `id` is its Media Foundation symbolic link, stable across replugging and
+/// device order changes and distinct for two cameras of the same model; `name` is for people.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceInfo {
+    pub id: String,
+    pub name: String,
+}
+
+/// The device listed under `id`, never another one: opening a different camera than the one
+/// selected would judge the user against the wrong camera's calibration.
+fn selected<'a, T>(devs: &'a [(String, T)], id: &str) -> Result<&'a T> {
+    let found = if id.is_empty() { None } else { devs.iter().find(|(d, _)| d == id) };
+    found.map(|(_, dev)| dev).ok_or_else(|| {
         let msg = match devs.len() {
             0 => "no camera is connected".to_string(),
-            n => format!("the selected camera (#{}) is not connected; {n} other camera(s) found, pick one in Settings", index + 1),
+            _ if id.is_empty() => "no camera is selected; pick one in Settings".to_string(),
+            n => format!("the selected camera is not connected; {n} other camera(s) found, pick one in Settings"),
         };
         windows::core::Error::new(MF_E_NOT_FOUND, msg)
     })
@@ -105,7 +115,9 @@ pub fn startup() -> Result<()> {
     unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE) }
 }
 
-fn devices() -> Result<Vec<IMFActivate>> {
+/// Every video capture device with its symbolic link; one without a link can't be told apart
+/// from the others, so it is left out rather than ever opened in another's place.
+fn devices() -> Result<Vec<(String, IMFActivate)>> {
     unsafe {
         let mut attrs = None;
         MFCreateAttributes(&mut attrs, 1)?;
@@ -117,7 +129,9 @@ fn devices() -> Result<Vec<IMFActivate>> {
         let mut out = Vec::with_capacity(count as usize);
         for i in 0..count as usize {
             if let Some(a) = (*raw.add(i)).take() {
-                out.push(a);
+                if let Some(id) = string_attr(&a, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK).filter(|id| !id.is_empty()) {
+                    out.push((id, a));
+                }
             }
         }
         if !raw.is_null() {
@@ -127,20 +141,22 @@ fn devices() -> Result<Vec<IMFActivate>> {
     }
 }
 
-pub fn list() -> Vec<String> {
+fn string_attr(a: &IMFActivate, key: &windows_core::GUID) -> Option<String> {
+    let mut s = PWSTR::null();
+    let mut len = 0u32;
+    // SAFETY: on success MF allocates `s`, freed here once copied.
+    unsafe {
+        a.GetAllocatedString(key, &mut s, &mut len).ok()?;
+        let out = s.to_string().ok();
+        CoTaskMemFree(Some(s.0 as *const _));
+        out
+    }
+}
+
+pub fn list() -> Vec<DeviceInfo> {
     let Ok(devs) = devices() else { return Vec::new() };
-    devs.iter()
-        .map(|d| unsafe {
-            let mut name = PWSTR::null();
-            let mut len = 0u32;
-            if d.GetAllocatedString(&MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &mut name, &mut len).is_ok() {
-                let s = name.to_string().unwrap_or_default();
-                CoTaskMemFree(Some(name.0 as *const _));
-                s
-            } else {
-                "Camera".to_string()
-            }
-        })
+    devs.into_iter()
+        .map(|(id, d)| DeviceInfo { name: string_attr(&d, &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME).unwrap_or_else(|| "Camera".into()), id })
         .collect()
 }
 
@@ -186,9 +202,10 @@ fn mode_rank(w: u32, h: u32, fps: Option<f32>) -> (bool, u8, i64, i32) {
 }
 
 impl Camera {
-    pub fn open(index: u32) -> Result<Camera> {
+    /// The camera listed under `id` (`DeviceInfo::id`); fails when it isn't connected.
+    pub fn open(id: &str) -> Result<Camera> {
         let devs = devices()?;
-        let dev = selected(&devs, index)?;
+        let dev = selected(&devs, id)?;
         unsafe {
             let source = ShutdownOnDrop(dev.ActivateObject::<IMFMediaSource>()?);
             let mut attrs = None;
@@ -330,12 +347,19 @@ mod tests {
 
     #[test]
     fn an_unplugged_selection_fails_instead_of_opening_another_camera() {
-        let devs = ["Webcam", "Camo"];
-        assert_eq!(*selected(&devs, 1).unwrap(), "Camo");
-        let e = selected(&devs, 2).unwrap_err();
+        let link = |s: &str| s.to_string();
+        // Two cameras of one model: told apart by their links, whatever their order.
+        let devs = [(link("usb#a"), "Webcam"), (link("usb#b"), "Webcam")];
+        assert_eq!(*selected(&devs, "usb#b").unwrap(), "Webcam");
+        assert!(std::ptr::eq(selected(&devs, "usb#b").unwrap(), &devs[1].1));
+        let reordered = [(link("usb#b"), "B"), (link("usb#a"), "A")];
+        assert_eq!(*selected(&reordered, "usb#a").unwrap(), "A");
+        // The selected one unplugged: the camera now first in line is not opened instead.
+        let e = selected(&[(link("laptop"), "Integrated")], "usb#a").unwrap_err();
         assert_eq!(e.code(), windows::Win32::Media::MediaFoundation::MF_E_NOT_FOUND);
-        assert!(e.message().contains("#3"), "{}", e.message());
-        assert!(selected::<&str>(&[], 0).is_err());
+        assert!(e.message().contains("not connected"), "{}", e.message());
+        assert!(selected(&[(link("laptop"), "Integrated")], "").is_err(), "nothing selected opens nothing");
+        assert!(selected::<&str>(&[], "usb#a").is_err());
     }
 
     struct Device<'a>(&'a Cell<u32>);

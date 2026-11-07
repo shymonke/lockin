@@ -654,12 +654,13 @@ impl ObjectModel {
 pub const TOUR_STOPPED: &str = "Stopped before the end; nothing was changed.";
 
 pub enum Cmd {
-    Start { camera: u32, interval: f64 },
+    /// Monitor the camera listed under `camera` (`camera::DeviceInfo::id`).
+    Start { camera: String, interval: f64 },
     Stop,
     Fast(bool),
     RunL2,
     /// Live preview for the dashboard: `Some(camera)` on, `None` off.
-    Preview(Option<u32>),
+    Preview(Option<String>),
     /// The calibrated positions (see `Settings::calibrations`).
     SetCalibration(Vec<Calibration>),
     /// `Settings::down_is_book`.
@@ -669,7 +670,7 @@ pub enum Cmd {
     /// A ball script started with the ball's (see `TourKind`).
     /// The tour's clock is the ball's, so both run (and hold for instructions) together. `tour`
     /// comes back on every message about it, so one the app has given up on is told apart.
-    Tour { tour: u64, camera: u32, kind: TourKind, clock: std::sync::Arc<crate::ball::TourClock> },
+    Tour { tour: u64, camera: String, kind: TourKind, clock: std::sync::Arc<crate::ball::TourClock> },
     Quit,
 }
 
@@ -1299,7 +1300,7 @@ struct Worker {
     wake: Box<dyn Fn() + Send>,
     preview: PreviewSlot,
     seq: u64,
-    cam: Option<(u32, Camera)>,
+    cam: Option<(String, Camera)>,
     face: Option<FaceModel>,
     mesh: Option<MeshModel>,
     obj: Option<(ObjectModel, Instant)>,
@@ -1321,12 +1322,12 @@ struct Worker {
     /// the camera it was measured with: it survives the camera being released and reopened
     /// (a pause, a break), not a switch to another camera.
     drift: [f32; 2],
-    drift_camera: Option<u32>,
+    drift_camera: Option<String>,
 }
 
 /// A same-camera close/reopen (pause, BRB) keeps session re-centring. Only selecting a different
 /// camera invalidates it.
-fn drift_for_camera(drift: [f32; 2], anchored_camera: Option<u32>, opened_camera: u32) -> ([f32; 2], Option<u32>) {
+fn drift_for_camera<'a>(drift: [f32; 2], anchored_camera: Option<&'a str>, opened_camera: &str) -> ([f32; 2], Option<&'a str>) {
     if anchored_camera.is_some_and(|camera| camera != opened_camera) {
         ([0.0; 2], None)
     } else {
@@ -1340,17 +1341,18 @@ impl Worker {
         (self.wake)();
     }
 
-    fn ensure(&mut self, index: u32) -> Result<(), String> {
-        let (drift, camera) = drift_for_camera(self.drift, self.drift_camera, index);
+    fn ensure(&mut self, id: &str) -> Result<(), String> {
+        let (drift, camera) = drift_for_camera(self.drift, self.drift_camera.as_deref(), id);
+        let camera = camera.map(str::to_owned);
         if drift != self.drift {
             self.set_drift(drift);
         }
         self.drift_camera = camera;
-        if self.cam.as_ref().map(|(i, _)| *i) != Some(index) {
+        if self.cam.as_ref().map(|(i, _)| i.as_str()) != Some(id) {
             self.cam = None;
             let cam =
-                Camera::open(index).map_err(|e| format!("Camera unavailable: {}", e.message()))?;
-            self.cam = Some((index, cam));
+                Camera::open(id).map_err(|e| format!("Camera unavailable: {}", e.message()))?;
+            self.cam = Some((id.to_owned(), cam));
         }
         if self.face.is_none() {
             self.face = Some(FaceModel::load().map_err(|e| format!("Face model failed: {e}"))?);
@@ -1615,7 +1617,7 @@ impl Worker {
     /// deadline runs from when the worker takes it up, so opening the camera and loading the
     /// models count against it. Those calls can't be interrupted: a stop during them is seen
     /// straight after (the ball has already flown home, see `ball::Step::Abandoned`).
-    fn tour(&mut self, tour: u64, index: u32, kind: TourKind, show_preview: bool, clock: &crate::ball::TourClock) -> Result<Msg, String> {
+    fn tour(&mut self, tour: u64, camera: &str, kind: TourKind, show_preview: bool, clock: &crate::ball::TourClock) -> Result<Msg, String> {
         const STEP: Duration = Duration::from_millis(150);
         const FACE_WAIT: Duration = Duration::from_secs(15);
         /// Clear looks the re-centring needs, and how far off (monitor fractions) its median may
@@ -1630,7 +1632,7 @@ impl Worker {
         if anchor && !self.calibrations.iter().any(|c| c.map.is_some()) {
             return Err("Not calibrated for this camera.".into());
         }
-        self.ensure(index)?;
+        self.ensure(camera)?;
         startup_gate(clock.cancelled(), deadline, Instant::now())?;
         let save = kind == TourKind::Calibrate;
         self.preflight(show_preview, if anchor { 3 } else { 8 }, deadline, clock)?;
@@ -1730,7 +1732,7 @@ impl Worker {
                 if !recalibrate {
                     let d = self.drift;
                     self.set_drift([0, 1].map(|k| (d[k] + 0.5 * (measured[k] - d[k])).clamp(-MAX_DRIFT, MAX_DRIFT)));
-                    self.drift_camera = Some(index);
+                    self.drift_camera = Some(camera.to_owned());
                 }
                 Ok(Anchor { measured, drift: self.drift, recalibrate })
             }),
@@ -1872,9 +1874,9 @@ pub fn spawn(rx: Receiver<Cmd>, tx: Sender<Msg>, wake: Box<dyn Fn() + Send>, pre
                 drift: [0.0; 2],
                 drift_camera: None,
             };
-            let mut running: Option<(u32, f64)> = None;
+            let mut running: Option<(String, f64)> = None;
             let mut previewing = false;
-            let mut camera_index = 0;
+            let mut camera_id = String::new();
             let mut fast = false;
             let mut want_l2 = false;
             let mut next_monitor = Instant::now();
@@ -1904,7 +1906,7 @@ pub fn spawn(rx: Receiver<Cmd>, tx: Sender<Msg>, wake: Box<dyn Fn() + Send>, pre
                 };
                 match cmd {
                     Some(Cmd::Start { camera, interval }) => {
-                        camera_index = camera;
+                        camera_id.clone_from(&camera);
                         running = Some((camera, interval));
                         next_monitor = Instant::now();
                         continue;
@@ -1921,8 +1923,8 @@ pub fn spawn(rx: Receiver<Cmd>, tx: Sender<Msg>, wake: Box<dyn Fn() + Send>, pre
                     }
                     Some(Cmd::Preview(camera)) => {
                         previewing = camera.is_some();
-                        if let Some(index) = camera {
-                            camera_index = index;
+                        if let Some(id) = camera {
+                            camera_id = id;
                             next_preview = Instant::now();
                         } else {
                             if let Ok(mut slot) = w.preview.lock() {
@@ -1966,8 +1968,7 @@ pub fn spawn(rx: Receiver<Cmd>, tx: Sender<Msg>, wake: Box<dyn Fn() + Send>, pre
                         continue;
                     }
                     Some(Cmd::Tour { tour, camera, kind, clock }) => {
-                        camera_index = camera;
-                        let msg = match w.tour(tour, camera, kind, previewing, &clock) {
+                        let msg = match w.tour(tour, &camera, kind, previewing, &clock) {
                             Ok(msg) => msg,
                             Err(error) => match kind {
                                 TourKind::Calibrate => Msg::Calibrated(tour, Err(error)),
@@ -1976,6 +1977,7 @@ pub fn spawn(rx: Receiver<Cmd>, tx: Sender<Msg>, wake: Box<dyn Fn() + Send>, pre
                             },
                         };
                         w.send(msg);
+                        camera_id = camera;
                         if running.is_none() && !previewing {
                             w.release_l1();
                         }
@@ -1993,9 +1995,9 @@ pub fn spawn(rx: Receiver<Cmd>, tx: Sender<Msg>, wake: Box<dyn Fn() + Send>, pre
                 if !monitor_due && !preview_due {
                     continue;
                 }
-                let index = running.map(|r| r.0).unwrap_or(camera_index);
+                let id = running.as_ref().map_or(camera_id.as_str(), |r| r.0.as_str());
                 let res = w
-                    .ensure(index)
+                    .ensure(id)
                     .and_then(|_| w.capture(monitor_due && want_l2, false));
                 match res {
                     Ok(a) => {
@@ -2026,7 +2028,7 @@ pub fn spawn(rx: Receiver<Cmd>, tx: Sender<Msg>, wake: Box<dyn Fn() + Send>, pre
                     }
                 }
                 if monitor_due {
-                    let interval = running.unwrap().1;
+                    let interval = running.as_ref().unwrap().1;
                     next_monitor = Instant::now()
                         + Duration::from_secs_f64(if fast { FAST_SECS } else { interval });
                 }
@@ -2121,8 +2123,8 @@ mod tests {
     #[test]
     fn reopening_same_camera_keeps_drift_but_switching_camera_resets_it() {
         let drift = [0.08, -0.04];
-        assert_eq!(drift_for_camera(drift, Some(2), 2), (drift, Some(2)));
-        assert_eq!(drift_for_camera(drift, Some(2), 7), ([0.0; 2], None));
+        assert_eq!(drift_for_camera(drift, Some("usb#a"), "usb#a"), (drift, Some("usb#a")));
+        assert_eq!(drift_for_camera(drift, Some("usb#a"), "usb#b"), ([0.0; 2], None));
     }
 
     fn pose(s: &FeatureSample) -> Pose {
