@@ -62,13 +62,19 @@ impl eframe::App for app::App {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    match args.get(1).map(String::as_str) {
+    let diagnosed = match args.get(1).map(String::as_str) {
         Some("--diag") if args.get(2).map(String::as_str) == Some("--watch") => {
-            return diag_watch(args.get(3).and_then(|s| s.parse().ok()).unwrap_or(20.0));
+            Some(diag_watch(args.get(3).and_then(|s| s.parse().ok()).unwrap_or(20.0)))
         }
-        Some("--diag") => return diag(&args[2..]),
+        Some("--diag") => Some(diag(&args[2..])),
         Some("--diag-screen") => return screen::diag(),
-        _ => {}
+        _ => None,
+    };
+    if let Some(result) = diagnosed {
+        return result.unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(1)
+        });
     }
     if !single_instance() {
         return;
@@ -158,7 +164,7 @@ fn single_instance() -> bool {
 /// by distance, head pose for eyes too small, the tracking-quality gate), one line per check: to
 /// see where the label changes while you move, turn or sit back. `at` is where the screen map puts
 /// the look (0..1 is on the monitor); `quality` is the frame's score and what lowered it.
-fn diag_watch(secs: f64) {
+fn diag_watch(secs: f64) -> Result<(), String> {
     use std::time::{Duration, Instant};
     let mut settings = config::Settings::load();
     let _ = camera::startup();
@@ -168,7 +174,7 @@ fn diag_watch(secs: f64) {
     let names = config::position_names(&calibrations);
     let face = vision::FaceModel::load().expect("face model");
     let mesh = vision::MeshModel::load().expect("face mesh model");
-    let mut cam = camera::Camera::open(&settings.camera_id).expect("open camera");
+    let mut cam = camera::Camera::open(&settings.camera_id).map_err(|e| format!("Camera unavailable: {}", e.message()))?;
     let mut f = camera::Frame { width: 0, height: 0, bgra: Vec::new() };
     let in_use = settings.connected_camera_id(&cameras).unwrap_or("not connected");
     println!("{:?} ({in_use}), {} calibrated positions; {secs:.0} s", settings.camera_name, calibrations.len());
@@ -180,7 +186,7 @@ fn diag_watch(secs: f64) {
     while started.elapsed().as_secs_f64() < secs {
         std::thread::sleep((started + Duration::from_millis(250 * i as u64)).saturating_duration_since(Instant::now()));
         i += 1;
-        cam.grab(&mut f).expect("grab");
+        cam.grab(&mut f).map_err(|e| format!("Camera read failed: {}", e.message()))?;
         let t = started.elapsed().as_secs_f64();
         let Some(d) = face.detect(&f).unwrap() else {
             jitter.update(None);
@@ -225,6 +231,7 @@ fn diag_watch(secs: f64) {
             None => println!("{t:>5.1}  {label:<7} {:>39} {eyes:>11} {:>6} {pos:<6}  not calibrated: head pose · {}", "", "", quality_text(&q)),
         }
     }
+    Ok(())
 }
 
 /// "quality 82%" or "quality 41% (too dark, eyes too small)".
@@ -240,7 +247,7 @@ fn quality_text(q: &policy::Quality) -> String {
 /// `lockin --diag [image ...]`: run the models on images (or the live camera when none given)
 /// and print detections, poses and timings. Live, it first prints the camera's warm-up frames,
 /// then times each stage over 60 frames at the preview's ~12 fps.
-fn diag(images: &[String]) {
+fn diag(images: &[String]) -> Result<(), String> {
     use std::time::{Duration, Instant};
     let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
     let mut settings = config::Settings::load();
@@ -328,7 +335,7 @@ fn diag(images: &[String]) {
     };
     // Stage timings at the preview cadence: face detector, mesh alone, mesh plus blendshapes, and the
     // tracked path the worker takes between detections (mesh seeded from the last frame's mesh).
-    let timings = |grab: &mut dyn FnMut(&mut camera::Frame)| {
+    let timings = |grab: &mut dyn FnMut(&mut camera::Frame) -> Result<(), String>| {
         let mut f = camera::Frame { width: 0, height: 0, bgra: Vec::new() };
         let mut stages: [(&str, Vec<f64>); 6] = [
             ("grab (wait for frame)", Vec::new()),
@@ -343,7 +350,7 @@ fn diag(images: &[String]) {
         for i in 0..60u32 {
             std::thread::sleep((started + Duration::from_secs_f64(i as f64 / 12.0)).saturating_duration_since(Instant::now()));
             let t = Instant::now();
-            grab(&mut f);
+            grab(&mut f)?;
             stages[0].1.push(ms(t));
             let t = Instant::now();
             let Some(d) = face.detect(&f).unwrap() else { continue };
@@ -377,30 +384,31 @@ fn diag(images: &[String]) {
             let q = |p: f64| v[((n - 1) as f64 * p).round() as usize];
             println!("{name:<40} {n:>3} {:>6.1} {:>6.1} {:>6.1} {:>6.1} {:>6.1}", v[0], q(0.5), q(0.95), v[n - 1], sd);
         }
+        Ok::<_, String>(())
     };
     if images.is_empty() {
         let in_use = settings.connected_camera_id(&cameras).unwrap_or("not connected");
         println!("cameras: {cameras:?}; opening {:?} ({in_use}; {} calibrated positions)", settings.camera_name, calibrations.len());
         let opened = Instant::now();
-        let mut cam = camera::Camera::open(&settings.camera_id).expect("open camera");
+        let mut cam = camera::Camera::open(&settings.camera_id).map_err(|e| format!("Camera unavailable: {}", e.message()))?;
         let mut f = camera::Frame { width: 0, height: 0, bgra: Vec::new() };
-        let luma = |f: &camera::Frame| f.bgra.chunks_exact(4).map(|p| p[1] as u64).sum::<u64>() / (f.width * f.height).max(1) as u64;
+        let luma = |f: &camera::Frame| f.bgra.as_chunks::<4>().0.iter().map(|p| p[1] as u64).sum::<u64>() / (f.width * f.height).max(1) as u64;
         println!("warm-up (ms since open: mean brightness/255):");
         let mut line = String::new();
         while opened.elapsed() < Duration::from_millis(1500) {
-            cam.grab(&mut f).expect("grab");
+            cam.grab(&mut f).map_err(|e| format!("Camera read failed: {}", e.message()))?;
             line += &format!(" {:.0}:{}", ms(opened), luma(&f));
         }
         println!(" {line}");
         report(&f);
-        timings(&mut |f| cam.grab(f).expect("grab"));
+        timings(&mut |f| cam.grab(f).map_err(|e| format!("Camera read failed: {}", e.message())))?;
     }
     let mut last = None;
     for path in images {
-        let img = image::open(path).expect("open image").to_rgba8();
+        let img = image::open(path).map_err(|e| format!("Couldn't open {path}: {e}"))?.to_rgba8();
         let (w, h) = img.dimensions();
         let mut bgra = img.into_raw();
-        for p in bgra.chunks_exact_mut(4) {
+        for p in bgra.as_chunks_mut::<4>().0 {
             p.swap(0, 2);
         }
         println!("{path} {w}x{h}");
@@ -414,6 +422,8 @@ fn diag(images: &[String]) {
             f.width = img.width;
             f.height = img.height;
             f.bgra.clone_from(&img.bgra);
-        });
+            Ok(())
+        })?;
     }
+    Ok(())
 }

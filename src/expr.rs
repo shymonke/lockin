@@ -56,8 +56,8 @@ impl C {
         let re = mathjs_format(self.re);
         if self.re == 0.0 {
             return match self.im {
-                x if x == 1.0 => "i".into(),
-                x if x == -1.0 => "-i".into(),
+                1.0 => "i".into(),
+                -1.0 => "-i".into(),
                 x => format!("{}i", mathjs_format(x)),
             };
         }

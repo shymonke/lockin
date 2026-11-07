@@ -499,7 +499,7 @@ impl MeshModel {
         let center = [(face.rect[0] + face.rect[2] * 0.5) * fw, (face.rect[1] + face.rect[3] * 0.5) * fh];
         // MediaPipe's crop: the detection box squared on its long side, enlarged 1.5x, rotated level.
         let side = (face.rect[2] * fw).max(face.rect[3] * fh) * 1.5;
-        if !(side >= 16.0) || !roll.is_finite() {
+        if side.is_nan() || side < 16.0 || !roll.is_finite() {
             return Ok(None);
         }
         let (sn, cs) = roll.sin_cos();
@@ -522,7 +522,7 @@ impl MeshModel {
             return Err(std::io::Error::other("unexpected face mesh output").into());
         }
         // Presence is a logit; below 0 the crop holds no face.
-        if !(presence > 0.0) {
+        if presence.is_nan() || presence <= 0.0 {
             return Ok(None);
         }
         let p = |i: usize| [pts[i * 3], pts[i * 3 + 1], pts[i * 3 + 2]];
@@ -642,7 +642,7 @@ impl ObjectModel {
         let input = Tensor::from_shape(&[1, 3, DET, DET], &data)?;
         let out = self.0.run(tvec!(input.into()))?;
         let mut o = Objects::default();
-        for row in floats(&out[0])?.chunks_exact(80) {
+        for row in floats(&out[0])?.as_chunks::<80>().0 {
             o.person = o.person.max(row[COCO_PERSON]);
             o.phone = o.phone.max(row[COCO_PHONE]);
         }
@@ -724,7 +724,7 @@ pub enum Msg {
         l2: Option<(Objects, f32)>,
     },
     /// Calibration tour `.0` finished.
-    Calibrated(u64, Result<Toured, String>),
+    Calibrated(u64, Result<Box<Toured>, String>),
     /// Check tracking finished: one entry per labelled cue of `ball::TOUR`.
     Checked {
         tour: u64,
@@ -927,11 +927,13 @@ impl Reasons {
 const HARD_MIN: usize = 3;
 
 /// Looks the tour could not keep, by reason, overall (the error names the commonest) and per
-/// step (cue name), with how many each step kept.
+/// step (cue name), with how many each step kept; and the kept looks with a warning (`unclear`:
+/// an unclear frame or eyes still moving), by reason.
 #[derive(Default, Debug)]
 struct Skipped {
     all: Reasons,
     steps: Vec<(&'static str, usize, Reasons)>,
+    unclear: Reasons,
 }
 
 impl Skipped {
@@ -946,8 +948,11 @@ impl Skipped {
         &mut self.steps[i]
     }
 
-    fn keep(&mut self, name: &'static str) {
+    fn keep(&mut self, name: &'static str, warn: Option<Reject>) {
         self.step(name).1 += 1;
+        if let Some(r) = warn {
+            self.unclear.add(r);
+        }
     }
 
     fn reject(&mut self, name: &'static str, r: Reject) {
@@ -981,33 +986,38 @@ fn rough_gaze(s: &FeatureSample) -> [f32; 2] {
     crate::gaze_map::gaze_angles(s, crate::policy::DEFAULT_EYE_GAIN, crate::policy::DEFAULT_EYE_GAIN)
 }
 
-/// A calibration look that can't be trusted: `sample_issue`, a lost iris (`policy::iris_lost`),
-/// a frame under `CAL_QUALITY` (dark, washed out, blurry, face partly hidden, jittery, or several
-/// milder problems together), or the gaze still moving since `prev` (the cue's previous look).
-fn calibration_issue(s: &FeatureSample, prev: Option<[f32; 2]>, quality: &Quality) -> Option<Reject> {
+/// What's wrong with a tour look: `Err` leaves it out, `Ok(Some)` keeps it with a warning. Shut
+/// or too-small eyes (`sample_issue`) and a lost iris (`policy::iris_lost`) can't be read; eyes
+/// still moving since `prev` (the cue's previous rough gaze) or an unclear frame (`unclear`) leave
+/// a re-centring look out but only warn while calibrating.
+fn look_issue(s: &FeatureSample, now: [f32; 2], prev: Option<[f32; 2]>, quality: &Quality, anchor: bool) -> Result<Option<Reject>, Reject> {
     match sample_issue(s) {
-        Some(Unsure::Blink) => return Some(Reject::Blink),
-        Some(Unsure::EyesSmall) => return Some(Reject::Small),
+        Some(Unsure::Blink) => return Err(Reject::Blink),
+        Some(Unsure::EyesSmall) => return Err(Reject::Small),
         None => {}
     }
     if crate::policy::iris_lost(s) {
-        return Some(Reject::Iris);
+        return Err(Reject::Iris);
     }
-    if quality.score < CAL_QUALITY {
-        return Some(Reject::Quality(quality.main.unwrap_or(Issue::Hidden)));
+    let moving = prev.is_some_and(|p| (p[0] - now[0]).hypot(p[1] - now[1]) > MOVING_DEG);
+    match moving.then_some(Reject::Moving).or_else(|| unclear(quality)) {
+        Some(r) if anchor => Err(r),
+        warn => Ok(warn),
     }
-    let now = rough_gaze(s);
-    prev.is_some_and(|p| (p[0] - now[0]).hypot(p[1] - now[1]) > MOVING_DEG).then_some(Reject::Moving)
 }
 
-/// Fewest clear looks the tour must keep sitting up (screen, book, away) and leaning back
-/// (screen, book, away); the engines need 5 per target.
-const TOUR_MIN: [usize; 3] = [20, 8, 8];
-const LEAN_MIN: [usize; 3] = [10, 5, 5];
-/// A learned ball spot counts as covered with this many clear still looks; sitting up must cover
-/// this many of its 9 spots, leaning back of its 5.
+/// A frame under `CAL_QUALITY` (dark, washed out, blurry, face partly hidden, jittery, or several
+/// milder problems together), by what cost it most.
+fn unclear(quality: &Quality) -> Option<Reject> {
+    (quality.score < CAL_QUALITY).then(|| Reject::Quality(quality.main.unwrap_or(Issue::Hidden)))
+}
+
+/// A learned ball spot counts as covered with this many clear still looks. Sitting up covering
+/// fewer than `SPOTS_WARN` of its 9 spots gets a note; leaning back's looks feed the screen map
+/// only covering `LEAN_SPOTS_MIN` of its 5, since a few far looks at one spot would steer the
+/// map's distance terms.
 const SPOT_LOOKS: usize = 3;
-const SPOTS_MIN: usize = 7;
+const SPOTS_WARN: usize = 7;
 const LEAN_SPOTS_MIN: usize = 4;
 
 /// The learned spots (`FeatureSample::at`) with at least `SPOT_LOOKS` still looks.
@@ -1032,47 +1042,51 @@ fn missing_spots(have: &[[f32; 2]]) -> Vec<&'static str> {
         .collect()
 }
 
+/// The targets (screen, book, away) without a single kept look: no face and readable eyes there.
+fn unread(looks: [&Vec<FeatureSample>; 3]) -> String {
+    let names = ["the screen", "your book", "looking away"].into_iter().zip(looks);
+    names.filter(|(_, l)| l.is_empty()).map(|(n, _)| n).collect::<Vec<_>>().join(" or ")
+}
+
 /// The positions from the tour's kept looks, `[sitting up, leaning back][screen, book, away]`.
-/// Sitting up must be complete and cover the screen; leaning back is left out, with a note, when
-/// it is short. Both get the one screen map.
+/// Sitting up needs a face and readable eyes at each target; leaning back without them is left
+/// out with a note. Thin screen coverage and a screen map that won't fit (tracking then follows
+/// head direction alone, as `policy` does for unmapped positions) are saved with a note.
 fn tour_positions(kept: [[Vec<FeatureSample>; 3]; 2], skipped: &Skipped) -> Result<Toured, String> {
     let [[screen, book, away], [lean_screen, lean_book, lean_away]] = kept;
     let why = skipped.why();
     let hard = skipped.hard_steps();
-    let hint = hard.as_ref().map_or(String::new(), |h| format!(" {h}"));
-    for (looks, min, target) in [(&screen, TOUR_MIN[0], "the screen"), (&book, TOUR_MIN[1], "your book"), (&away, TOUR_MIN[2], "looking away")] {
-        if looks.len() < min {
-            return Err(format!("Only {} clear looks at {target} ({why}); calibrate again.{hint}", looks.len()));
-        }
+    let missing = unread([&screen, &book, &away]);
+    if !missing.is_empty() {
+        let hint = hard.map_or(String::new(), |h| format!(" {h}"));
+        return Err(format!("Your face and eyes weren't read at {missing} ({why}); calibrate again.{hint}"));
     }
+    let lean_missing = unread([&lean_screen, &lean_book, &lean_away]);
     let spots = covered(&screen);
-    if spots.len() < SPOTS_MIN {
-        return Err(format!(
-            "Only {} of the 9 screen spots read clearly (missing: {}; {why}); calibrate again.{hint}",
-            spots.len(),
-            missing_spots(&spots).join(", ").to_lowercase()
-        ));
-    }
     let lean_spots = covered(&lean_screen).len();
-    let lean_ok = lean_screen.len() >= LEAN_MIN[0] && lean_book.len() >= LEAN_MIN[1] && lean_away.len() >= LEAN_MIN[2] && lean_spots >= LEAN_SPOTS_MIN;
-    // A few far looks at one spot would steer the map's distance terms; only a complete leaning-
-    // back half feeds it.
-    let far: &[FeatureSample] = if lean_ok { &lean_screen } else { &[] };
-    let map = crate::gaze_map::fit_tour(&screen, far).ok_or_else(|| format!("The screen looks didn't add up to a map ({why}); calibrate again.{hint}"))?;
-    let lean_note = (!lean_ok).then(|| {
-        format!(
-            "Leaning back wasn't saved: only {} clear looks at the screen ({lean_spots} of 5 spots), {} at your book and {} away ({why}).",
-            lean_screen.len(),
-            lean_book.len(),
-            lean_away.len()
-        )
-    });
-    let note = match (lean_note, hard) {
-        (Some(n), Some(h)) => Some(format!("{n} {h}")),
-        (n, h) => n.or(h),
-    };
-    let lean = lean_ok.then(|| Calibration::from_tour(lean_screen, lean_book, lean_away, true, Some(map.clone())));
-    Ok(Toured { upright: Calibration::from_tour(screen, book, away, false, Some(map)), lean, note })
+    let far: &[FeatureSample] = if lean_missing.is_empty() && lean_spots >= LEAN_SPOTS_MIN { &lean_screen } else { &[] };
+    let map = crate::gaze_map::fit_tour(&screen, far);
+    let notes: Vec<String> = [
+        (!lean_missing.is_empty()).then(|| format!("Leaning back wasn't saved: your face and eyes weren't read at {lean_missing} ({why}).")),
+        (lean_missing.is_empty() && far.is_empty())
+            .then(|| format!("Leaning back read only {lean_spots} of its 5 screen spots clearly, so the screen map leaves it out.")),
+        (spots.len() < SPOTS_WARN).then(|| {
+            let gaps = missing_spots(&spots).join(", ").to_lowercase();
+            format!("Only {} of the 9 screen spots read clearly (missing: {gaps}); tracking there may be less reliable.", spots.len())
+        }),
+        map.is_none().then(|| format!("The screen looks didn't fit a screen map ({why}); tracking follows head direction only until you calibrate again.")),
+        hard,
+        skipped.unclear.commonest().map(|r| {
+            let kept: usize = skipped.steps.iter().map(|s| s.1).sum();
+            format!("{} of {kept} looks saved were unclear ({}); tracking may be less reliable.", skipped.unclear.total(), r.advice())
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let note = (!notes.is_empty()).then(|| notes.join(" "));
+    let lean = lean_missing.is_empty().then(|| Calibration::from_tour(lean_screen, lean_book, lean_away, true, map.clone()));
+    Ok(Toured { upright: Calibration::from_tour(screen, book, away, false, map), lean, note })
 }
 
 /// The names of `TOUR`'s check steps, in order.
@@ -1091,9 +1105,30 @@ struct CheckSample {
     quality: Quality,
 }
 
-/// Below this the calibration isn't saved; below `CHECK_WARN` it is, with advice.
-const CHECK_FAIL: f32 = 0.5;
+/// Below this the check's advice joins the note.
 const CHECK_WARN: f32 = 0.8;
+
+/// The tour's positions with its check's score. A check under `CHECK_WARN` adds advice to the
+/// note rather than discarding positions read from the face and eyes.
+fn calibrated(kept: [[Vec<FeatureSample>; 3]; 2], skipped: &Skipped, checks: &[CheckSample], down: bool) -> Result<Toured, String> {
+    let mut t = tour_positions(kept, skipped)?;
+    let score = score_check(&t, checks, &check_steps(), down);
+    if score.score < CHECK_WARN {
+        let pct = |x: f32| (x * 100.0).round();
+        let advice = format!(
+            "The check read {}% right; {} was weakest ({}%). If it misreads, calibrate again following the ball closely.",
+            pct(score.score),
+            score.weakest.trim_start_matches("Check: ").to_lowercase(),
+            pct(score.weakest_score)
+        );
+        t.note = Some(match t.note.take() {
+            Some(n) => format!("{n} {advice}"),
+            None => advice,
+        });
+    }
+    t.upright.score = Some(score);
+    Ok(t)
+}
 
 /// The check's looks judged against the new positions as live checks would (`policy::judge`,
 /// with each look's quality): each target's share of looks read right, where a look that couldn't
@@ -1164,28 +1199,25 @@ const L2_IDLE_DROP: Duration = Duration::from_secs(60);
 const CAMERA_FRAME_WAIT: Duration = Duration::from_secs(5);
 const SLOW_CAMERA_ADVICE: &str = "The camera is sending frames too slowly; close other apps using it, then try again.";
 /// What a preflight that ran out of time (`Worker::preflight`) says, by its commonest problem.
-const PREFLIGHT_ADVICE: [&str; 6] = [
+const PREFLIGHT_ADVICE: [&str; 3] = [
     "The camera didn't see your face with both eyes; sit in front of it and try again.",
     "Your eyes are too small in the camera picture; sit closer or pick a sharper camera, then try again.",
-    "Your face is too dark for the camera; light it from the front, then try again.",
-    "Your face is washed out; move the light behind the camera or away from the window, then try again.",
-    SLOW_CAMERA_ADVICE,
     "Your eyes read as closed; open them and look at the screen, then try again.",
 ];
 /// `PREFLIGHT_ADVICE` entry for blinks.
-const BLINKS: usize = 5;
+const BLINKS: usize = 2;
 
 /// A preflight's tally of the frames read so far: the run of good frames and each problem's count.
 struct Preflight {
     need: usize,
     deadline: Instant,
     good: usize,
-    why: [usize; 6],
+    why: [usize; 3],
 }
 
 impl Preflight {
     fn new(need: usize, deadline: Instant) -> Preflight {
-        Preflight { need, deadline, good: 0, why: [0; 6] }
+        Preflight { need, deadline, good: 0, why: [0; 3] }
     }
 
     /// One frame read at `at`: `Some(Some(i))` problem `i` (resets the run), `Some(None)` a good
@@ -1561,42 +1593,25 @@ impl Worker {
         Ok(())
     }
 
-    /// Before a ball script's clock starts: `need` frames in a row with one face and both eyes,
-    /// eyes wide enough to read, the face neither too dark nor washed out, and frames arriving
-    /// steadily. Gives up at `deadline` naming the commonest problem (an empty chair included), or
-    /// as soon as the user stops on the startup card (`clock` cancelled). The camera may have just
-    /// been opened (another camera, a cold start), so the first frames often fail.
+    /// Before a ball script's clock starts: `need` frames in a row with one face and both eyes
+    /// readable (`sample_issue`); poor light, a dim face or slow frames don't hold it up (the
+    /// tour's note warns about unclear looks). Gives up at `deadline` naming the commonest problem
+    /// (an empty chair included), or as soon as the user stops on the startup card (`clock`
+    /// cancelled). The camera may have just been opened (another camera, a cold start), so the
+    /// first frames often fail.
     fn preflight(&mut self, show_preview: bool, need: usize, deadline: Instant, clock: &crate::ball::TourClock) -> Result<(), String> {
-        /// Each eye this many pixels across: facing the camera, both should be readable.
-        const EYE_PX: f32 = 16.0;
-        const LUMA: std::ops::RangeInclusive<f32> = 45.0..=225.0;
-        const SLOW: Duration = Duration::from_millis(250);
         let mut run = Preflight::new(need, deadline);
-        let mut last = Instant::now();
         loop {
             let a = self.capture_before(false, true, run.deadline)?;
-            let interval = last.elapsed();
-            last = Instant::now();
             if show_preview {
                 self.preview(&a)?;
             }
             let issue = match (&a.face, &a.feature) {
-                (Some(f), Some(s)) => {
-                    let luma = face_stats(&self.frame, f.rect)[0];
-                    if sample_issue(s) == Some(Unsure::Blink) {
-                        None
-                    } else if s.eye_px[0].min(s.eye_px[1]) < EYE_PX {
-                        Some(Some(1))
-                    } else if luma < *LUMA.start() {
-                        Some(Some(2))
-                    } else if luma > *LUMA.end() {
-                        Some(Some(3))
-                    } else if run.good > 0 && interval > SLOW {
-                        Some(Some(4))
-                    } else {
-                        Some(None)
-                    }
-                }
+                (Some(_), Some(s)) => match sample_issue(s) {
+                    Some(Unsure::Blink) => None,
+                    Some(Unsure::EyesSmall) => Some(Some(1)),
+                    None => Some(None),
+                },
                 _ => Some(Some(0)),
             };
             if let Some(verdict) = run.judge(issue, clock.cancelled(), Instant::now()) {
@@ -1687,26 +1702,29 @@ impl Worker {
                     None => skipped.reject(cue.name, Reject::NoFace),
                     Some(mut s) => {
                         let last = prev.filter(|p| p.0 == cue.name).map(|p| p.1);
-                        prev = Some((cue.name, rough_gaze(&s)));
-                        if let Some(r) = calibration_issue(&s, last, &a.quality.unwrap_or_default()) {
-                            skipped.reject(cue.name, r);
-                        } else if anchor {
-                            let map = self.position.and_then(|p| self.calibrations.get(p)).and_then(|c| c.map.as_ref());
-                            if let Some(map) = map.or_else(|| self.calibrations.iter().find_map(|c| c.map.as_ref())) {
-                                let [u, v] = map.predict_raw(&s);
-                                offsets.push([cue.at[0] - u, cue.at[1] - v]);
+                        let now = rough_gaze(&s);
+                        prev = Some((cue.name, now));
+                        match look_issue(&s, now, last, &a.quality.unwrap_or_default(), anchor) {
+                            Err(r) => skipped.reject(cue.name, r),
+                            Ok(_) if anchor => {
+                                let map = self.position.and_then(|p| self.calibrations.get(p)).and_then(|c| c.map.as_ref());
+                                if let Some(map) = map.or_else(|| self.calibrations.iter().find_map(|c| c.map.as_ref())) {
+                                    let [u, v] = map.predict_raw(&s);
+                                    offsets.push([cue.at[0] - u, cue.at[1] - v]);
+                                }
                             }
-                        } else {
-                            skipped.keep(cue.name);
-                            s.turn = cue.act == crate::ball::Act::Turn;
-                            s.nod = cue.act == crate::ball::Act::Nod;
-                            s.at = (cue.expect == Some(crate::ball::Expect::Screen)).then_some(cue.at);
-                            let target = match cue.expect {
-                                Some(crate::ball::Expect::Book) => 1,
-                                Some(crate::ball::Expect::Away) => 2,
-                                _ => 0,
-                            };
-                            kept[cue.lean as usize][target].push(s);
+                            Ok(warn) => {
+                                skipped.keep(cue.name, warn);
+                                s.turn = cue.act == crate::ball::Act::Turn;
+                                s.nod = cue.act == crate::ball::Act::Nod;
+                                s.at = (cue.expect == Some(crate::ball::Expect::Screen)).then_some(cue.at);
+                                let target = match cue.expect {
+                                    Some(crate::ball::Expect::Book) => 1,
+                                    Some(crate::ball::Expect::Away) => 2,
+                                    _ => 0,
+                                };
+                                kept[cue.lean as usize][target].push(s);
+                            }
                         }
                     }
                 },
@@ -1723,7 +1741,7 @@ impl Worker {
         }
         Ok(match kind {
             TourKind::Check => Msg::Checked { tour, steps: check_report(script, &looks), error: None },
-            TourKind::Calibrate => Msg::Calibrated(tour, self.finish_calibration(kept, &skipped, &checks)),
+            TourKind::Calibrate => Msg::Calibrated(tour, self.finish_calibration(kept, &skipped, &checks).map(Box::new)),
             TourKind::Anchor => Msg::Anchored(tour, if offsets.len() < ANCHOR_LOOKS {
                 Err(format!("Couldn't read your eyes on the ball ({}); tracking is left as it was.", skipped.why()))
             } else {
@@ -1739,36 +1757,9 @@ impl Worker {
         })
     }
 
-    /// The tour's positions, judged on its check: not saved when the check reads under
-    /// `CHECK_FAIL`, saved with advice under `CHECK_WARN`. A saved calibration starts without
-    /// re-centring.
+    /// The tour's positions (`calibrated`); a saved calibration starts without re-centring.
     fn finish_calibration(&mut self, kept: [[Vec<FeatureSample>; 3]; 2], skipped: &Skipped, checks: &[CheckSample]) -> Result<Toured, String> {
-        let mut t = tour_positions(kept, skipped)?;
-        let score = score_check(&t, checks, &check_steps(), self.down_is_book);
-        let pct = |x: f32| (x * 100.0).round();
-        if score.score < CHECK_FAIL {
-            return Err(format!(
-                "The check after calibrating read only {}% right ({} worst, {}%; {}); calibrate again.{}",
-                pct(score.score),
-                score.weakest.trim_start_matches("Check: "),
-                pct(score.weakest_score),
-                skipped.why(),
-                skipped.hard_steps().map_or(String::new(), |h| format!(" {h}"))
-            ));
-        }
-        if score.score < CHECK_WARN {
-            let advice = format!(
-                "The check read {}% right; {} was weakest ({}%). If it misreads, calibrate again following the ball closely.",
-                pct(score.score),
-                score.weakest.trim_start_matches("Check: ").to_lowercase(),
-                pct(score.weakest_score)
-            );
-            t.note = Some(match t.note.take() {
-                Some(n) => format!("{n} {advice}"),
-                None => advice,
-            });
-        }
-        t.upright.score = Some(score);
+        let t = calibrated(kept, skipped, checks, self.down_is_book)?;
         self.set_drift([0.0; 2]);
         self.drift_camera = None;
         Ok(t)
@@ -1809,7 +1800,7 @@ fn face_stats(f: &Frame, rect: [f32; 4]) -> [f32; 2] {
 /// pixels it covers, into `out` (reused). Returns the size.
 fn downscale_rgba(f: &Frame, out: &mut Vec<u8>) -> (u32, u32) {
     let width = f.width.min(PREVIEW_W);
-    let height = if f.width == 0 { 0 } else { (f.height * width / f.width).max(1) };
+    let height = (f.height * width).checked_div(f.width).map_or(0, |h| h.max(1));
     out.clear();
     out.resize(width * height * 4, 255);
     let span = |i: usize, n: usize, src: usize| {
@@ -1823,7 +1814,7 @@ fn downscale_rgba(f: &Frame, out: &mut Vec<u8>) -> (u32, u32) {
             let mut bgr = [0u32; 3];
             for sy in y0..y1 {
                 let row = &f.bgra[(sy * f.width + x0) * 4..(sy * f.width + x1) * 4];
-                for p in row.chunks_exact(4) {
+                for p in row.as_chunks::<4>().0 {
                     bgr[0] += p[0] as u32;
                     bgr[1] += p[1] as u32;
                     bgr[2] += p[2] as u32;
@@ -2136,7 +2127,7 @@ mod tests {
     }
 
     #[test]
-    fn mostly_unsure_check_fails_validation() {
+    fn mostly_unsure_check_scores_unjudged_looks_as_wrong() {
         use crate::ball::Expect;
         let toured = tour_positions(simulated_tour(), &Skipped::default()).unwrap();
         let mut u = User::new(55.0, 12);
@@ -2153,7 +2144,6 @@ mod tests {
         let score = score_check(&toured, &looks, &["screen", "book", "away"], false);
         assert!((score.score - 0.1).abs() < 1e-6, "{score:?}");
         assert!((score.unsure - 0.9).abs() < 1e-6, "{score:?}");
-        assert!(score.score < CHECK_FAIL, "mostly-unreadable checks must not be saved");
         assert_eq!(score.engine, "New");
     }
 
@@ -2251,111 +2241,120 @@ mod tests {
         assert!(t.upright.map.is_some() && t.upright.map == lean.map);
         assert_eq!(lean.away_samples.len(), 12, "leaning back keeps its own away looks");
         assert_eq!(lean.version, crate::config::CAL_VERSION);
-        // Too little leaning back: sitting up alone, saying why.
+        // Leaning back over one spot: saved, but its few far looks don't steer the map.
         let mut short = simulated_tour();
         short[1][0].truncate(4);
         let t = tour_positions(short, &Skipped::default()).unwrap();
-        assert!(t.lean.is_none() && t.note.unwrap().contains("4 clear looks"));
-        // ...and its few far looks don't steer the map either.
+        assert!(t.lean.is_some() && t.note.unwrap().contains("Leaning back read only 1 of its 5"));
         assert_eq!(t.upright.map, crate::gaze_map::fit_tour(&simulated_tour()[0][0], &[]));
-        // Sitting up must be complete; the reason names the commonest skip.
-        let mut no_book = simulated_tour();
-        no_book[0][1].truncate(3);
-        let e = tour_positions(no_book, &skipped(Reject::Small, 30)).err().unwrap();
-        assert!(e.contains("your book") && e.contains("too small"), "{e}");
+        // No face at the book leaning back: sitting up alone, saying why.
+        let mut no_lean_book = simulated_tour();
+        no_lean_book[1][1].clear();
+        let t = tour_positions(no_lean_book, &skipped(Reject::NoFace, 9)).unwrap();
+        let note = t.note.unwrap();
+        assert!(t.lean.is_none() && note.contains("weren't read at your book (face not found"), "{note}");
     }
 
     #[test]
-    fn tour_needs_most_of_the_screen_covered_and_names_what_is_missing() {
+    fn sparse_screen_looks_are_saved_with_coverage_and_map_warnings() {
+        // The bottom edge and bottom corners never read clearly: saved, naming them.
         let mut tour = simulated_tour();
-        // The bottom edge and bottom corners never read clearly.
         tour[0][0].retain(|s| s.at.is_none_or(|a| a[1] < 0.9));
-        let e = tour_positions(tour, &skipped(Reject::Moving, 9)).err().unwrap();
-        assert!(e.contains("6 of the 9") && e.contains("bottom edge") && e.contains("bottom-right corner") && e.contains("kept moving"), "{e}");
+        let t = tour_positions(tour, &skipped(Reject::Small, 9)).unwrap();
+        let note = t.note.unwrap();
+        assert!(t.upright.map.is_some() && note.contains("6 of the 9") && note.contains("bottom edge") && note.contains("bottom-right corner"), "{note}");
+        // Eyes read at one screen spot only, nothing leaning back: too little for a map, so the
+        // head-pose position is saved and the note says so.
+        let mut one_spot = simulated_tour();
+        let first = one_spot[0][0].iter().find_map(|s| s.at).unwrap();
+        one_spot[0][0].retain(|s| s.at == Some(first));
+        one_spot[1][0].clear();
+        let t = calibrated(one_spot, &skipped(Reject::Small, 9), &[], false).unwrap();
+        let note = t.note.unwrap();
+        assert!(t.upright.map.is_none() && t.upright.screen.is_some() && t.lean.is_none(), "{note}");
+        assert!(note.contains("1 of the 9") && note.contains("head direction only"), "{note}");
     }
 
     #[test]
-    fn calibration_drops_lost_irises_and_moving_eyes() {
+    fn calibration_keeps_moving_eyes_with_a_warning_and_drops_unreadable_ones() {
         let mut user = User::new(55.0, 3);
-        let good = Quality::default();
         let s = user.at([0.5, 0.45], [0.0, 0.0]);
-        assert_eq!(calibration_issue(&s, None, &good), None);
-        assert_eq!(calibration_issue(&s, Some(rough_gaze(&s)), &good), None, "eyes held still");
-        let moved = rough_gaze(&user.at([0.97, 0.45], [0.0, 0.0]));
-        assert_eq!(calibration_issue(&s, Some(moved), &good), Some(Reject::Moving));
+        let clear = crate::policy::assess(&Signals { detector: 0.9, presence: Some(0.99), jitter: Some(1.0), ..Default::default() }, Some(&s));
+        let issue = |l: &FeatureSample, prev: Option<[f32; 2]>, anchor| look_issue(l, rough_gaze(l), prev, &clear, anchor);
+        assert_eq!(issue(&s, None, false), Ok(None));
+        // Looks either side of the 5° line, the eyes really turning towards the right edge.
+        let moved = |x: f32, user: &mut User| {
+            let to = user.at([x, 0.45], [0.0, 0.0]);
+            let [a, b] = [rough_gaze(&s), rough_gaze(&to)];
+            ((a[0] - b[0]).hypot(a[1] - b[1]), to)
+        };
+        let steps: Vec<(f32, FeatureSample)> = (1..50).map(|k| moved(0.5 + k as f32 * 0.01, &mut user)).collect();
+        let under = steps.iter().filter(|m| m.0 <= MOVING_DEG).max_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
+        let over = steps.iter().filter(|m| m.0 > MOVING_DEG).min_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
+        assert!(under.0 > MOVING_DEG - 1.0 && over.0 < MOVING_DEG + 1.0, "{} {}", under.0, over.0);
+        assert_eq!(issue(&under.1, Some(rough_gaze(&s)), false), Ok(None));
+        assert_eq!(issue(&over.1, Some(rough_gaze(&s)), false), Ok(Some(Reject::Moving)), "calibrating keeps it, warned");
+        assert_eq!(issue(&over.1, Some(rough_gaze(&s)), true), Err(Reject::Moving), "re-centring leaves it out");
         let mut lost = s.clone();
         lost.values[3] = 1.25;
-        assert_eq!(calibration_issue(&lost, None, &good), Some(Reject::Iris));
+        assert_eq!(issue(&lost, None, false), Err(Reject::Iris));
         // The far eye of a turned head may read anything: it isn't held against the look.
         let mut turned = lost.clone();
         turned.eye_px = [8.0, 30.0];
-        assert_eq!(calibration_issue(&turned, None, &good), None);
+        assert_eq!(issue(&turned, None, false), Ok(None));
         let mut apart = s.clone();
         apart.values[5] = apart.values[3] + 0.35;
-        assert_eq!(calibration_issue(&apart, None, &good), Some(Reject::Iris));
-    }
-
-    #[test]
-    fn calibration_keeps_no_dark_tiny_jittery_or_hidden_looks() {
-        let mut user = User::new(55.0, 4);
-        let s = user.at([0.5, 0.45], [0.0, 0.0]);
-        let q = |sig: Signals, s: &FeatureSample| crate::policy::assess(&sig, Some(s));
-        let cases = [
-            (Signals { luma: 33.0, ..Default::default() }, Issue::Dark),
-            (Signals { luma: 240.0, ..Default::default() }, Issue::Bright),
-            (Signals { jitter: Some(10.0), ..Default::default() }, Issue::Jitter),
-            (Signals { detector: 0.52, presence: Some(0.6), ..Default::default() }, Issue::Hidden),
-            (Signals { contrast: 5.0, ..Default::default() }, Issue::Blurry),
-        ];
-        for (sig, issue) in cases {
-            assert_eq!(calibration_issue(&s, None, &q(sig, &s)), Some(Reject::Quality(issue)), "{issue:?}");
-        }
-        // Eyes under 12 px are the existing too-small reason.
+        assert_eq!(issue(&apart, None, false), Err(Reject::Iris));
+        // Eyes under 12 px can't be read at all.
         let tiny = FeatureSample { eye_px: [10.0, 9.0], ..s.clone() };
-        assert_eq!(calibration_issue(&tiny, None, &q(Signals::default(), &tiny)), Some(Reject::Small));
-        // One mild problem alone is still a clear look: dim light, smallish eyes.
-        assert_eq!(calibration_issue(&s, None, &q(Signals { luma: 46.0, ..Default::default() }, &s)), None);
-        let smallish = FeatureSample { eye_px: [13.0, 13.0], ..s.clone() };
-        assert_eq!(calibration_issue(&smallish, None, &q(Signals::default(), &smallish)), None);
-        // Together they are not.
-        assert!(calibration_issue(&smallish, None, &q(Signals { luma: 46.0, ..Default::default() }, &smallish)).is_some());
-    }
-
-    /// The tour's keep-or-skip for one look of step `name`.
-    fn gate(skipped: &mut Skipped, kept: &mut Vec<FeatureSample>, name: &'static str, s: FeatureSample, quality: Quality) {
-        match calibration_issue(&s, None, &quality) {
-            Some(r) => skipped.reject(name, r),
-            None => {
-                skipped.keep(name);
-                kept.push(s);
-            }
-        }
+        assert_eq!(issue(&tiny, None, false), Err(Reject::Small));
+        // Kept moving looks are counted in the saved note.
+        let mut warned = Skipped::default();
+        warned.keep("Middle", issue(&over.1, Some(rough_gaze(&s)), false).unwrap());
+        let note = tour_positions(simulated_tour(), &warned).unwrap().note.unwrap();
+        assert!(note.contains("1 of 1 looks saved were unclear (eyes kept moving"), "{note}");
     }
 
     #[test]
-    fn dark_steps_are_left_out_and_named_with_what_to_do() {
-        let dark = crate::policy::assess(&Signals { luma: 30.0, ..Default::default() }, None);
-        let fine = Quality::default();
-        // Looking left in poor light: most of its looks are left out, the step still has enough.
-        let [[screen, book, away], lean] = simulated_tour();
-        let mut skipped = Skipped::default();
-        let mut kept_away = Vec::new();
-        for (k, s) in away.into_iter().enumerate() {
-            let (name, q) = if k % 2 == 0 { ("Looking left", if k < 8 { dark } else { fine }) } else { ("Looking right", fine) };
-            gate(&mut skipped, &mut kept_away, name, s, q);
+    fn dim_or_jittery_tours_with_readable_eyes_save_the_same_positions_with_a_warning() {
+        let tour = simulated_tour();
+        let q = |sig: Signals| crate::policy::assess(&sig, Some(&tour[0][0][0]));
+        let dim = q(Signals { luma: 30.0, ..Default::default() });
+        let jittery = q(Signals { jitter: Some(10.0), ..Default::default() });
+        assert!(dim.score < CAL_QUALITY && jittery.score < CAL_QUALITY, "{dim:?} {jittery:?}");
+        let mut warned = Skipped::default();
+        let n = tour.iter().flatten().map(Vec::len).sum::<usize>();
+        for k in 0..n {
+            warned.keep("Book", unclear(if k % 3 == 0 { &jittery } else { &dim }));
         }
-        assert_eq!(kept_away.len(), 8);
-        let t = tour_positions([[screen.clone(), book.clone(), kept_away], lean.clone()], &skipped).unwrap();
+        let clean = calibrated(simulated_tour(), &Skipped::default(), &[], false).unwrap();
+        let t = calibrated(tour, &warned, &[], false).unwrap();
+        assert!(t.upright.map == clean.upright.map && t.lean.is_some(), "the looks, not the light, make the positions");
         let note = t.note.unwrap();
-        assert!(note.contains("Hard to read: Looking left (too dark: add light in front of you)") && !note.contains("Looking right"), "{note}");
-        // The book read in the dark throughout: not saved, and the error says why and where.
-        let mut skipped = Skipped::default();
-        let mut kept_book = Vec::new();
-        for (k, s) in book.into_iter().enumerate() {
-            gate(&mut skipped, &mut kept_book, "Book", s, if k < 10 { dark } else { fine });
+        assert!(note.contains(&format!("{n} of {n} looks saved were unclear (too dark: add light in front of you)")), "{note}");
+        // Without a face on the book, there is nothing to save.
+        let mut no_book = simulated_tour();
+        no_book[0][1].clear();
+        let e = calibrated(no_book, &skipped(Reject::NoFace, 40), &[], false).err().unwrap();
+        assert!(e.contains("weren't read at your book") && e.contains("face not found"), "{e}");
+        let e = calibrated(Default::default(), &skipped(Reject::NoFace, 90), &[], false).err().unwrap();
+        assert!(e.contains("the screen or your book or looking away"), "{e}");
+    }
+
+    #[test]
+    fn a_poor_check_with_face_and_eyes_is_saved_with_its_advice() {
+        let mut user = User::new(55.0, 5);
+        let mut checks = Vec::new();
+        // Every check step spent looking at the screen's centre: book and away read wrong.
+        for c in crate::ball::TOUR.iter().filter(|c| c.check) {
+            let Some(expect) = c.expect else { continue };
+            (0..6).for_each(|_| checks.push(check_sample(c.name, expect, user.at([0.5, 0.5], [0.0, 0.0]))));
         }
-        let e = tour_positions([[screen, kept_book, simulated_tour()[0][2].clone()], lean], &skipped).err().unwrap();
-        assert!(e.contains("2 clear looks at your book") && e.contains("too dark: add light in front of you") && e.contains("Hard to read: Book"), "{e}");
+        let t = calibrated(simulated_tour(), &Skipped::default(), &checks, false).unwrap();
+        let score = t.upright.score.as_ref().unwrap();
+        assert!(score.score < 0.5, "{score:?}");
+        let note = t.note.unwrap();
+        assert!(note.contains(&format!("The check read {}% right", (score.score * 100.0).round())), "{note}");
     }
 
     #[test]

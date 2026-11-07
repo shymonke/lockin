@@ -1,10 +1,10 @@
-//! Focus policy: turns cheap observations into warnings, alarms and escalation requests.
+//! Focus policy: turns cheap observations into warnings, alarms and escalation requests. A long
+//! "looking at screen" streak triggers a screen check against the site lists.
 //!
 //! Layers, cheapest first:
 //! - L0 screen: foreground app/site, polled every second (no screenshots).
 //! - L1 camera: face + iris/head features, one frame every few seconds; switches to fast sampling when off.
 //! - L2 camera: object detector (person / phone), only on demand (face lost, long head-down).
-//! A long "looking at screen" streak triggers a screen check against the site lists.
 
 use crate::config::{Calibration, FeatureSample, Pose, Settings, GAZE_FEATURES};
 use crate::gaze_map::{gaze_angles, median, nearness, sample_nearness, ScreenMap};
@@ -318,7 +318,7 @@ pub fn iris_lost(s: &FeatureSample) -> bool {
 /// Below this `Quality::score` (or `Quality::head` for a head-pose reading) a live look is not
 /// judged: the label holds ("Checking…"), so a poor frame never calls Away or rings an alarm.
 pub const LIVE_QUALITY: f32 = 0.45;
-/// Calibration keeps only looks at least this clear (`vision::calibration_issue`).
+/// Calibration looks under this are kept with a warning; re-centring leaves them out (`vision::unclear`).
 pub const CAL_QUALITY: f32 = 0.65;
 
 /// Something about a frame that makes its reading less trustworthy.
@@ -1261,7 +1261,7 @@ impl Policy {
             if let (true, Some(cal), Some(p)) = (s.posture_hints, reference, obs.face) {
                 if cal.area > 0.0 && p.area >= cal.area * s.lean_ratio {
                     let since = *self.lean_since.get_or_insert(now);
-                    let cooled = self.last_posture.map_or(true, |t| now - t >= POSTURE_COOLDOWN);
+                    let cooled = self.last_posture.is_none_or(|t| now - t >= POSTURE_COOLDOWN);
                     if now - since >= POSTURE_SECS && cooled {
                         self.last_posture = Some(now);
                         out.push(Action::PostureHint);

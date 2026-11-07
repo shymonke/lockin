@@ -133,7 +133,7 @@ impl ScreenMap {
         }
         let x: Vec<[f32; INPUTS]> = raw.iter().map(|r| std::array::from_fn(|i| (r[i] - map.mean[i]) / map.scale[i])).collect();
         let mut sigma = [0.0; 2];
-        for axis in 0..2 {
+        for (axis, sigma) in sigma.iter_mut().enumerate() {
             let y: Vec<f32> = looks.iter().map(|s| s.at.unwrap()[axis]).collect();
             let mut w = vec![1.0f32; y.len()];
             let mut beta = [0.0f32; INPUTS];
@@ -141,7 +141,7 @@ impl ScreenMap {
                 beta = ridge(&x, &y, &w)?;
                 let resid: Vec<f32> = x.iter().zip(&y).map(|(xi, yi)| yi - xi.iter().zip(&beta).map(|(a, b)| a * b).sum::<f32>()).collect();
                 let s = robust_sd(&resid);
-                sigma[axis] = s;
+                *sigma = s;
                 if pass == HUBER_PASSES {
                     break;
                 }
@@ -200,12 +200,14 @@ fn solve(mut a: [[f64; INPUTS]; INPUTS], mut b: [f64; INPUTS]) -> Option<[f64; I
         }
         a.swap(col, pivot);
         b.swap(col, pivot);
-        for r in col + 1..INPUTS {
-            let f = a[r][col] / a[col][col];
-            for c in col..INPUTS {
-                a[r][c] -= f * a[col][c];
+        let (head, tail) = a.split_at_mut(col + 1);
+        let pivot_row = &head[col];
+        for (i, row) in tail.iter_mut().enumerate() {
+            let f = row[col] / pivot_row[col];
+            for (x, p) in row[col..].iter_mut().zip(&pivot_row[col..]) {
+                *x -= f * p;
             }
-            b[r] -= f * b[col];
+            b[col + 1 + i] -= f * b[col];
         }
     }
     let mut out = [0f64; INPUTS];

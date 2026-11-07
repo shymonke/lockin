@@ -135,6 +135,9 @@ struct SaveFailure {
     shown: bool,
 }
 
+/// A saved calibration: the positions kept for the camera, a note, and its check score.
+type CalSaved = (Vec<&'static str>, Option<String>, Option<crate::config::CalScore>);
+
 pub struct App {
     pub s: Settings,
     saved_s: Settings,
@@ -177,7 +180,7 @@ pub struct App {
     /// moves (its window is hidden while the ball runs).
     cal_done: u64,
     /// Last calibration: the positions saved, a note, and its check score; or why it stopped.
-    cal_result: Option<Result<(Vec<&'static str>, Option<String>, Option<crate::config::CalScore>), String>>,
+    cal_result: Option<Result<CalSaved, String>>,
     /// Last Check tracking result and how many have finished (the dashboard shows a new one).
     check: Option<(Vec<vision::CheckStep>, Option<String>)>,
     check_done: u64,
@@ -450,7 +453,7 @@ impl App {
     /// A calibration tour's positions replace the camera in use's: sitting up, and leaning back
     /// when it was captured. Nothing is saved (or replaced) when the selected camera isn't in the
     /// device list any more: its ID is what the positions are kept under.
-    fn save_tour(&mut self, t: vision::Toured) -> Result<(Vec<&'static str>, Option<String>, Option<crate::config::CalScore>), String> {
+    fn save_tour(&mut self, t: vision::Toured) -> Result<CalSaved, String> {
         let score = t.upright.score.clone();
         let Some(camera) = self.camera_in_use() else {
             return Err("The selected camera is no longer listed; nothing was saved. Pick it in Settings, then calibrate again.".into());
@@ -878,7 +881,7 @@ impl App {
                         continue;
                     }
                     self.cal_done += 1;
-                    self.cal_result = Some(result.and_then(|t| self.save_tour(t)));
+                    self.cal_result = Some(result.and_then(|t| self.save_tour(*t)));
                 }
                 vision::Msg::Checked { steps, error, .. } => {
                     if !finished {

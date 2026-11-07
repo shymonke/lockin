@@ -27,7 +27,7 @@ enum Step {
     Warn(&'static str),
     Alarm,
     Back,
-    StepAway,
+    Brb,
     Calc(bool),
     CalcKey(&'static str),
     Camera,
@@ -75,8 +75,8 @@ const SCRIPT: &[(f32, Step)] = &[
     (30.0, Fold(false)),
     (30.2, Cursor(Spot::Away)),
     (30.5, Mark("Step away without alarms")),
-    (31.0, StepAway),
-    (34.0, StepAway),
+    (31.0, Brb),
+    (34.0, Brb),
     (35.0, Mark("A calculator one shortcut away")),
     (35.0, Calc(true)),
     (35.8, CalcKey("2")),
@@ -316,7 +316,7 @@ impl App {
                     self.alert = None;
                 }
             }
-            StepAway => self.brb_or_back(),
+            Brb => self.brb_or_back(),
             Calc(open) => {
                 self.calc_open = open;
                 if open {

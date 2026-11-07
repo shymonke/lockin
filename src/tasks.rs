@@ -258,7 +258,7 @@ impl TaskStore {
 
     pub fn current_streak(&self, today: &str) -> u32 {
         let Some(mut expect) = parse_day(today) else { return 0 };
-        if self.day(today).map_or(true, |d| d.completed_focus == 0) {
+        if self.day(today).is_none_or(|d| d.completed_focus == 0) {
             expect -= 1;
         }
         let mut count = 0;

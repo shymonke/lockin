@@ -97,7 +97,7 @@ impl Pomodoro {
         let next = match self.phase {
             Phase::Focus => {
                 self.completed_focus += 1;
-                if s.long_break_every > 0 && self.completed_focus % s.long_break_every == 0 {
+                if s.long_break_every > 0 && self.completed_focus.is_multiple_of(s.long_break_every) {
                     Phase::LongBreak
                 } else {
                     Phase::ShortBreak

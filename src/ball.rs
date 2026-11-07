@@ -797,7 +797,7 @@ impl Ball {
                             self.sounds(i, &mut out);
                         }
                         let resting = matches!(cue.act, Act::Nod | Act::Turn | Act::Book);
-                        let pulse = (!waiting && cue.act == Act::Look && landed >= 0.0).then_some(landed).unwrap_or(f32::INFINITY);
+                        let pulse = if !waiting && cue.act == Act::Look && landed >= 0.0 { landed } else { f32::INFINITY };
                         let labelled = self.script.iter().filter(|c| c.expect.is_some()).count();
                         let step = self.script[..=i].iter().filter(|c| c.expect.is_some()).count().max(1);
                         let look = Look {

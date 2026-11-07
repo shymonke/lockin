@@ -143,11 +143,11 @@ flowchart LR
   on one clock, so the looks are labelled with the step you are actually doing. The spots within a
   part follow on by themselves, with a soft note on each:
   0. First a start check, before the clock, while the ball rests at the first spot with a card
-     ("Sit facing the camera", Stop / Esc to cancel): one face with both eyes, eyes at least 16 px
-     across, the face neither too dark nor washed out, and frames arriving steadily, for eight
-     frames in a row. Within 15 s of the worker taking the tour up (opening the camera and loading
-     the models count against it; a frame read after that is too late), or the tour ends and the
-     dialog says which of those failed (an empty chair reads as no face). A camera that stops
+     ("Sit facing the camera", Stop / Esc to cancel): one face with both eyes readable (at least
+     12 px across, open) for eight frames in a row; dim light or slow frames don't hold it up.
+     Within 15 s of the worker taking the tour up (opening the camera and loading the models count
+     against it; a frame read after that is too late), or the tour ends and the dialog says which
+     of those failed (an empty chair reads as no face). A camera that stops
      delivering a frame is closed at the deadline and reopened on the next attempt. Nothing is
      sampled before the check passes. Stop / Esc sends the ball home at once, and so does the card
      itself after 25 s if the camera never answers (a driver stuck opening it): the worker can't
@@ -169,20 +169,22 @@ flowchart LR
   Each step's looks become that target's samples, minus the first moments while the eyes land
   (0.9 s, 1.5 s for the book; for looking away the ball's 0.8 s exit plus 1.5 s, each look-away
   step 0.8 s longer so as many looks count). Skipped too: blinks, eyes too small in the picture,
-  frames without a face, an iris the mesh lost at the eye's corner (or the two eyes pointing far
-  apart), frames whose tracking quality is under 65 % (too dark, washed out, blurry, face partly
-  hidden, jittery, or several milder problems together), and looks where the eyes were still
-  moving (over 5° since the step's previous look). A step that left out most of its looks (at
-  least 3, more than it kept) is named with what to do about its commonest reason, for example
-  "Hard to read: Book (too dark: add light in front of you)", in the saved note or the error. The
-  screen looks of both halves, each with the ball's spot, fit the screen map. The tour then judges
-  its check as live checks would (poor frames count as not right) and saves two positions for the
+  frames without a face, and an iris the mesh lost at the eye's corner (or the two eyes pointing
+  far apart). A step that left out most of its looks (at least 3, more than it kept) is named with
+  what to do about its commonest reason in the saved note or the error. Looks whose tracking
+  quality is under 65 % (too dark, washed out, blurry, face partly hidden, jittery) or where the
+  eyes were still moving (over 5° since the step's previous look) are kept, and the note says how
+  many and what to fix, for example "unclear (too dark: add light in front of you)". The screen
+  looks of both halves, each with the ball's spot, fit the screen map. The tour then judges its
+  check as live checks would (poor frames count as not right) and saves two positions for the
   camera in use, **Sitting up** and **Leaning back**, replacing its earlier ones; the dialog shows
   the check's score, how far from the ball the map put the check spots and the weakest step.
-  Nothing is saved when sitting up is short of clear looks (20 screen, 8 book, 8 away), covers
-  fewer than 7 of the 9 spots (at least 3 clear looks each; the dialog names the missing ones) or
-  the check reads under 50 % right; under 80 % it is saved with advice. Leaning back needs 10
-  screen looks over 4 of its 5 spots, 5 book and 5 away, or only sitting up is saved, with a note.
+  Nothing is saved only when sitting up has no readable face and eyes at the screen, the book or
+  looking away. Fewer than 7 of the 9 spots covered (at least 3 clear looks each) is saved with a
+  note naming the missing ones; screen looks too few for a map are saved with a note, tracking by
+  head direction only (and no re-centring) until you calibrate again; a check under 80 % right is
+  saved with advice. Leaning back without a readable face and eyes at one of its targets is left
+  out, with a note; its screen looks feed the map only when they cover 4 of its 5 spots.
   The camera stays on through the tour. Redo it when you move the laptop. Uncalibrated, LockIn
   falls back to head pose.
 - **Re-centring** (Settings → Camera → "Re-centre tracking when a focus block starts", on by
@@ -355,7 +357,9 @@ Diagnostics (print only, nothing saved):
 
 - `lockin --diag` opens the live camera, prints its warm-up frames' brightness, one full report (face,
   mesh, head pose, eye look, gaze label, person/phone), then each stage's time over 60 frames at the
-  preview's 12 fps (min, median, p95, max, spread). The app must be closed: it holds the camera.
+  preview's 12 fps (min, median, p95, max, spread). The app must be closed: it holds the camera. A
+  camera that can't be opened or read, or an image that can't be opened, prints why and exits with
+  code 1.
 - `lockin --diag img1.jpg img2.png` prints that report for each image, then the stage times on the
   last one.
 - `lockin --diag-screen` prints what the screen layer sees (app, title, URL) for 15 s.

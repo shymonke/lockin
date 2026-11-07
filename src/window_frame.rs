@@ -123,16 +123,16 @@ unsafe extern "system" fn remove_frame(hwnd: HWND, _: LPARAM) -> BOOL {
         let _ = set_attribute(hwnd, DWMWA_BORDER_COLOR, &DWMWA_COLOR_NONE);
         let _ = set_attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_DONOTROUND);
         if set_attribute(hwnd, DWMWA_NCRENDERING_POLICY, &DWMNCRP_DISABLED).is_ok() {
-            let _ = SetPropW(hwnd, marker, Some(HANDLE(1usize as *mut _)));
+            let _ = SetPropW(hwnd, marker, Some(HANDLE(std::ptr::without_provenance_mut(1))));
         }
         // Built click-through (saved setting): already layered before the subclass existed.
         show_layered(hwnd);
         // Store winit's proc before swapping so overlay_proc can always forward.
         let proc_ptr: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT = overlay_proc;
         let old = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
-        if old != proc_ptr as isize {
+        if old != proc_ptr as usize as isize {
             let _ = SetPropW(hwnd, OLD_PROC, Some(HANDLE(old as *mut _)));
-            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, proc_ptr as isize);
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, proc_ptr as usize as isize);
             let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
             SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(CAPTION_STYLES as isize));
             let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);

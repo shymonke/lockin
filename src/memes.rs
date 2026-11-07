@@ -33,7 +33,7 @@ impl CatStyle {
             Kind::BrbOverdue => CatStyle::Alarm,
             Kind::LookingAway => CatStyle::Scuba,
             Kind::Site(_) | Kind::ScreenSite(_) => {
-                if seed % 2 == 0 { CatStyle::Scuba } else { CatStyle::Judging }
+                if seed.is_multiple_of(2) { CatStyle::Scuba } else { CatStyle::Judging }
             }
         }
     }
@@ -200,7 +200,7 @@ impl UserMeme {
             for f in dec.into_frames().take(MAX_FRAMES) {
                 let f = f.ok()?;
                 let (n, d) = f.delay().numer_denom_ms();
-                let ms = if d == 0 { 100 } else { (n / d).max(20) };
+                let ms = n.checked_div(d).map_or(100, |q| q.max(20));
                 raw.push((shrink(f.into_buffer()), Duration::from_millis(ms as u64)));
             }
         } else {

@@ -226,7 +226,7 @@ impl Camera {
                 i += 1;
                 if let Some((w, h)) = frame_size(&t) {
                     let rank = mode_rank(w, h, frame_rate(&t));
-                    if best.as_ref().map_or(true, |(r, _)| rank > *r) {
+                    if best.as_ref().is_none_or(|(r, _)| rank > *r) {
                         best = Some((rank, t));
                     }
                 }
