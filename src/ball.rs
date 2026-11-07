@@ -55,6 +55,8 @@ const R: f32 = 11.0;
 const BALL_WIN: f32 = 800.0;
 /// Widest guide card (fits beside the ball on the window's inward half).
 const CARD_W: f32 = 360.0;
+/// Clearance kept between text or a card and the monitor's edges.
+const EDGE: f32 = 12.0;
 /// The startup card while the worker looks for a clear face. Preflight gives up on its own
 /// (15 s for calibration and checks, 6 s for re-centring) and says what was wrong.
 const STARTING: &str = "Sit facing the camera\nThe tour starts once the camera sees your face with both eyes clearly. If it can't, it stops by itself and says why.";
@@ -552,7 +554,8 @@ impl Ball {
     /// Move the ball window over screen point `c` and draw the ball there.
     fn show_at(&self, ui: &Ui, p: &egui::Painter, c: Pos2, look: Look) -> Option<Card> {
         ui.ctx().send_viewport_cmd(ViewportCommand::OuterPosition(c - Vec2::splat(BALL_WIN / 2.0)));
-        self.draw(p, self.local(ui, c), self.monitor.center() - c, look)
+        let monitor = Rect::from_min_max(self.local(ui, self.monitor.min), self.local(ui, self.monitor.max));
+        self.draw(p, self.local(ui, c), self.monitor.center() - c, text_area(monitor, p.clip_rect()), look)
     }
 
     /// Screen point (points) → this frame's local coordinates, using where the OS has the window now.
@@ -795,8 +798,9 @@ impl Ball {
     }
 
     /// The ball at `c` (local): halo, a thump on the beat, a fading ping ring, the head-turn
-    /// arrows, and the instruction card or a caption. Returns the card while one is shown.
-    fn draw(&self, p: &egui::Painter, c: Pos2, inward: Vec2, look: Look) -> Option<Card> {
+    /// arrows, and the instruction card or a caption, kept within `area`. Returns the card while
+    /// one is shown.
+    fn draw(&self, p: &egui::Painter, c: Pos2, inward: Vec2, area: Rect, look: Look) -> Option<Card> {
         let since_pulse = look.since_pulse;
         let thump = if since_pulse < 0.3 { (1.0 - (since_pulse / 0.3 - 0.4).abs() / 0.6).max(0.0) } else { 0.0 };
         let halo = 6.0 + 4.0 * thump.max(look.breathe.unwrap_or(0.0));
@@ -821,7 +825,7 @@ impl Ball {
             }
         }
         if look.gate && !look.say.is_empty() {
-            return Some(card(p, c, inward, &look));
+            return Some(card(p, area, c, inward, &look));
         }
         // Running: the activity's title (or where in the tour this is) under the ball, small.
         let title = look.say.split_once('\n').map_or(look.say, |s| s.0);
@@ -831,19 +835,88 @@ impl Ball {
             _ => title.to_string(),
         };
         if !text.is_empty() {
-            let g = p.layout_no_wrap(text, FontId::proportional(16.0), theme::TEXT);
-            let at = pos2(c.x - g.size().x / 2.0, c.y + R + 22.0);
-            p.rect_filled(Rect::from_min_size(at, g.size()).expand2(vec2(10.0, 5.0)), 8.0, Color32::from_black_alpha(210));
-            p.galley(at, g, theme::TEXT);
+            caption(p, area, c, text);
         }
         None
     }
 }
 
-/// The instruction card beside the ball at `c`, on the side facing the middle of the monitor
-/// (`inward`): a direction mark for the activity, the instruction in large type, where in the
-/// tour this is, and Stop / Continue. Dark plate so it reads over anything.
-fn card(p: &egui::Painter, c: Pos2, inward: Vec2, look: &Look) -> Card {
+/// Where text and cards may go, in local coordinates: on the monitor (`monitor`, clear of its
+/// edges) and inside the window as the OS has it this frame (`viewport`).
+fn text_area(monitor: Rect, viewport: Rect) -> Rect {
+    monitor.shrink(EDGE).intersect(viewport)
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Side {
+    Right,
+    Left,
+    Below,
+    Above,
+}
+
+/// `r` moved the least to lie inside `area`; its top-left stays inside when it is too big.
+fn inside(r: Rect, area: Rect) -> Rect {
+    let x = r.min.x.min(area.max.x - r.width()).max(area.min.x);
+    let y = r.min.y.min(area.max.y - r.height()).max(area.min.y);
+    Rect::from_min_size(pos2(x, y), r.size())
+}
+
+/// Where something of `size` goes beside the ball at `c`, `gap` from its centre: on the first of
+/// `sides` where it fits within `area`, slid along that side as needed; failing all, the first
+/// side pushed inside (over the ball if it must). The ball itself never moves.
+fn place(area: Rect, c: Pos2, size: Vec2, gap: f32, sides: &[Side]) -> Rect {
+    let beside = |side| {
+        let min = match side {
+            Side::Right => pos2(c.x + gap, c.y - size.y / 2.0),
+            Side::Left => pos2(c.x - gap - size.x, c.y - size.y / 2.0),
+            Side::Below => pos2(c.x - size.x / 2.0, c.y + gap),
+            Side::Above => pos2(c.x - size.x / 2.0, c.y - gap - size.y),
+        };
+        Rect::from_min_size(min, size)
+    };
+    // Half a point of slack for the window's rounding to whole pixels.
+    let room = area.expand(0.5);
+    sides
+        .iter()
+        .find_map(|&side| {
+            // Slid along its side only, so it never comes nearer the ball.
+            let want = beside(side);
+            let slid = inside(want, area).min;
+            let min = match side {
+                Side::Right | Side::Left => pos2(want.min.x, slid.y),
+                Side::Below | Side::Above => pos2(slid.x, want.min.y),
+            };
+            let r = Rect::from_min_size(min, size);
+            room.contains_rect(r).then_some(r)
+        })
+        .unwrap_or_else(|| inside(beside(sides[0]), area))
+}
+
+/// The card's sides by preference: towards the middle of the monitor (`inward`) on its main axis,
+/// then the other axis, then away from the middle.
+fn card_sides(inward: Vec2) -> [Side; 4] {
+    let (h, h_away) = if inward.x > 0.0 { (Side::Right, Side::Left) } else { (Side::Left, Side::Right) };
+    let (v, v_away) = if inward.y >= 0.0 { (Side::Below, Side::Above) } else { (Side::Above, Side::Below) };
+    if inward.x.abs() > inward.y.abs() { [h, v, v_away, h_away] } else { [v, h, h_away, v_away] }
+}
+
+/// The running caption under the ball at `c` (above it near the bottom), wrapped to and kept
+/// within `area`. Returns its plate.
+fn caption(p: &egui::Painter, area: Rect, c: Pos2, text: String) -> Rect {
+    let pad = vec2(10.0, 5.0);
+    let g = p.layout(text, FontId::proportional(16.0), theme::TEXT, (area.width() - pad.x * 2.0).max(80.0));
+    let plate = place(area, c, g.size() + pad * 2.0, R + 22.0 - pad.y, &[Side::Below, Side::Above]);
+    p.rect_filled(plate, 8.0, Color32::from_black_alpha(210));
+    p.galley(plate.min + pad, g, theme::TEXT);
+    plate
+}
+
+/// The instruction card beside the ball at `c`, preferably on the side facing the middle of the
+/// monitor (`inward`), always within `area`: a direction mark for the activity, the instruction
+/// in large type, where in the tour this is, and Stop / Continue. Dark plate so it reads over
+/// anything.
+fn card(p: &egui::Painter, area: Rect, c: Pos2, inward: Vec2, look: &Look) -> Card {
     const PAD: f32 = 18.0;
     const MARK: f32 = 44.0;
     let (title, rest) = look.say.split_once('\n').unwrap_or((look.say, ""));
@@ -853,16 +926,7 @@ fn card(p: &egui::Painter, c: Pos2, inward: Vec2, look: &Look) -> Card {
     let text_h = title.size().y + body.as_ref().map_or(0.0, |b| b.size().y + 6.0);
     let buttons_h = 36.0;
     let h = PAD + text_h.max(MARK) + 14.0 + buttons_h + PAD;
-    let size = vec2(CARD_W, h);
-    let gap = R + 26.0;
-    let min = if inward.x.abs() > inward.y.abs() {
-        let x = if inward.x > 0.0 { c.x + gap } else { c.x - gap - size.x };
-        pos2(x, c.y - size.y / 2.0)
-    } else {
-        let y = if inward.y >= 0.0 { c.y + gap } else { c.y - gap - size.y };
-        pos2(c.x - size.x / 2.0, y)
-    };
-    let card = Rect::from_min_size(min, size);
+    let card = place(area, c, vec2(CARD_W, h), R + 26.0, &card_sides(inward));
     p.rect_filled(card, 14.0, Color32::from_rgba_unmultiplied(16, 18, 23, 240));
     p.rect_stroke(card, 14.0, Stroke::new(1.0, Color32::from_white_alpha(40)), egui::StrokeKind::Inside);
     let mark_c = pos2(card.left() + PAD + MARK / 2.0, card.top() + PAD + MARK / 2.0);
@@ -1063,5 +1127,73 @@ mod tests {
             start += c.secs;
         }
         assert!(TOUR[0].gate && TOUR.iter().filter(|c| c.gate).count() >= 7);
+    }
+
+    /// Runs `f` with a painter and the text area and local ball centre `show_at` gets for the ball
+    /// at screen point `at` on `monitor`, with the window placed as `show_at` asks.
+    fn on_screen(monitor: Rect, at: Pos2, mut f: impl FnMut(&egui::Painter, Rect, Pos2)) {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let viewport = Rect::from_min_size(Pos2::ZERO, Vec2::splat(BALL_WIN));
+        let raw = egui::RawInput { screen_rect: Some(viewport), ..Default::default() };
+        let _ = ctx.run_ui(raw, |ui| {
+            let to_local = Pos2::ZERO - (at - Vec2::splat(BALL_WIN / 2.0));
+            let area = text_area(monitor.translate(to_local), viewport);
+            f(ui.painter(), area, at + to_local);
+        });
+    }
+
+    /// Spots on each edge and corner, the ball's centre right on the edge or just inside it.
+    fn edge_spots(monitor: Rect) -> Vec<Pos2> {
+        let k = [0.0, 0.03, 0.5, 0.97, 1.0];
+        k.iter().flat_map(|&x| k.iter().map(move |&y| (x, y))).filter(|&(x, y)| x != 0.5 || y != 0.5).map(|(x, y)| monitor.min + vec2(x * monitor.width(), y * monitor.height())).collect()
+    }
+
+    const MONITORS: [Rect; 3] = [
+        Rect { min: pos2(0.0, 0.0), max: pos2(1920.0, 1080.0) },
+        // Left of and above the primary monitor.
+        Rect { min: pos2(-1366.0, -200.0), max: pos2(0.0, 568.0) },
+        Rect { min: pos2(-1280.0, -720.0), max: pos2(0.0, 0.0) },
+    ];
+
+    #[test]
+    fn instruction_cards_and_their_buttons_stay_on_screen_and_off_the_ball_at_every_edge() {
+        let longest = TOUR.iter().map(|c| c.say).max_by_key(|s| s.len()).unwrap();
+        let long = "Look at the book on your desk\nKeep your head still and look down at the book or notes in front of you, as you would while studying, until the ball comes back. Then look at the ball again and wait for the next step.";
+        for monitor in MONITORS {
+            for at in edge_spots(monitor) {
+                for (say, proceed) in [(STARTING, false), (longest, true), (long, true)] {
+                    on_screen(monitor, at, |p, area, c| {
+                        let look = Look { say, gate: true, proceed, step: proceed.then_some((3, 9)), act: Some(Act::Look), ..Look::plain() };
+                        let card = card(p, area, c, monitor.center() - at, &look);
+                        let why = format!("{monitor:?} at {at:?}: {:?} outside {area:?}", card.card);
+                        assert!(area.expand(0.5).contains_rect(card.card), "{why}");
+                        assert!(card.card.contains_rect(card.stop) && card.proceed.is_none_or(|r| card.card.contains_rect(r)), "{why}");
+                        assert_eq!(card.proceed.is_some(), proceed);
+                        assert!(!card.card.intersects(Rect::from_center_size(c, Vec2::splat(R * 2.0))), "{why} covers the ball");
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn captions_wrap_and_stay_on_screen_going_above_the_ball_at_the_bottom() {
+        let long = "Follow the ball with your eyes only, keeping your head still and facing the screen · 3 of 9".to_string();
+        for monitor in MONITORS {
+            for at in edge_spots(monitor) {
+                on_screen(monitor, at, |p, area, c| {
+                    for text in ["Look at the ball · 3 of 9".to_string(), long.clone()] {
+                        let plate = caption(p, area, c, text);
+                        let why = format!("{monitor:?} at {at:?}: {plate:?} outside {area:?}");
+                        assert!(area.expand(0.5).contains_rect(plate), "{why}");
+                        assert!(!plate.intersects(Rect::from_center_size(c, Vec2::splat(R * 2.0))), "{why} covers the ball");
+                    }
+                });
+            }
+            // Near the bottom (over the taskbar) the caption reads above the ball.
+            let low = pos2(monitor.center().x, monitor.max.y - 0.03 * monitor.height());
+            on_screen(monitor, low, |p, area, c| assert!(caption(p, area, c, "Look at the ball · 3 of 9".into()).max.y < c.y - R));
+        }
     }
 }

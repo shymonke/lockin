@@ -130,7 +130,10 @@ flowchart LR
 - **Calibration tour** (main window → Calibrate, ~90 s of looking): the main window steps aside and
   the timer bar folds into a ball. Each new part (following the ball, tipping and turning the head,
   the book, looking left, looking right, leaning back, the check) waits with a card beside the ball:
-  the instruction in large type, a plain direction mark, Stop and Continue. Nothing is sampled until
+  the instruction in large type, a plain direction mark, Stop and Continue. The card, and the
+  caption under the ball while a part runs, stay whole on the ball's monitor (over the taskbar
+  too): beside the ball towards the middle, else above, below or on the other side, captions
+  wrapped; the ball itself keeps its spot at the edge. Nothing is sampled until
   you press Space or click Continue; only the card takes the mouse, the rest of the screen stays
   click-through; Esc or Stop ends the tour and nothing changes. The ball and the vision worker run
   on one clock, so the looks are labelled with the step you are actually doing. The spots within a

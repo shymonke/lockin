@@ -7,10 +7,9 @@
 - `a559169`: stable camera selection and scoped tour errors; 118 tests passed.
 - `36169bc`: preserve unreadable settings and report save failures; 120 tests passed.
 - `3c78b3a`: timer-strip reflow and concise, bounded popups; 122 tests/build passed; pending user's visual check, do not revisit unless reported.
+- `4dbb0c7`: calibrations isolated by camera device ID; conservative legacy migration; parent 123 tests/build passed.
 
 ## Queue
-1. Finish running calibration-storage package (`finish-camera-identity-run`); do not steer. Review diff, independently test/build, commit if green.
-   - Builder result (uncommitted): calibrations keyed by `Calibration::camera_id` (symbolic link); `camera` kept as friendly name/legacy key. Legacy name records migrate only to a unique connected name match without own ID records; ambiguous kept unused. 123 tests + `cargo build --profile fast -j 1` passed; isolated `LOCKIN_DATA_DIR` simulated-inventory harness passed, removed. No twin-camera hardware/replug/UI exercised.
 2. Calibration instruction card/caption text clamped inside the screen.
 3. Left/right look-away: ball moves toward that edge, disappears BEFORE capture.
 4. Screen-perimeter gradient animation plus pill/ball gradient glows (one package).
