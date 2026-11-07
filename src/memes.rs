@@ -29,7 +29,7 @@ impl CatStyle {
     pub fn for_kind(kind: &Kind, seed: u64) -> CatStyle {
         match kind {
             Kind::Absent => CatStyle::Sleepy,
-            Kind::Phone => CatStyle::Judging,
+            Kind::Phone | Kind::PhoneApp(_) => CatStyle::Judging,
             Kind::BrbOverdue => CatStyle::Alarm,
             Kind::LookingAway => CatStyle::Scuba,
             Kind::Site(_) | Kind::ScreenSite(_) => {

@@ -87,10 +87,6 @@ function Build-AndLaunch {
     $script:app = $null
     New-Item -ItemType Directory -Path $runDir -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $repo "target\$profile\lockin.exe") -Destination $exe -Force
-    $webViewLoader = Join-Path $repo "target\$profile\WebView2Loader.dll"
-    if (Test-Path -LiteralPath $webViewLoader -PathType Leaf) {
-        Copy-Item -LiteralPath $webViewLoader -Destination (Join-Path $runDir 'WebView2Loader.dll') -Force
-    }
     $script:app = Start-Process -FilePath $exe -WorkingDirectory $repo -WindowStyle Hidden -PassThru
     $null = $script:app.Handle
     Start-Sleep -Milliseconds 300

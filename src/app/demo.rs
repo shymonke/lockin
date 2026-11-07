@@ -4,7 +4,8 @@
 //! alerts it shows are the scripted ones), moves the mouse where a feature needs it, and writes
 //! one caption mark per scene to `marks.json` so the edit can line captions up with the footage.
 
-use super::{App, CalTarget, Level};
+use super::{App, Level};
+use crate::vision::TourKind;
 use crate::config::{PillTheme, Settings};
 use crate::policy::{Action, Kind};
 use eframe::egui;
@@ -98,8 +99,9 @@ const SCRIPT: &[(f32, Step)] = &[
     (58.0, Sheet(None)),
     (58.5, Mark("Calibrate by following the ball")),
     (58.5, Calibrate),
-    (78.0, Mark("LockIn")),
-    (81.0, End),
+    // The tour runs ~68 s after the pill folds and the ball flies out, then flies home.
+    (131.0, Mark("LockIn")),
+    (134.0, End),
 ];
 
 pub struct Demo {
@@ -297,7 +299,7 @@ impl App {
                     }
                     Spot::Ball => {
                         let home = self.s.overlay_pos.map(|[x, y]| egui::pos2(x, y)).unwrap_or_default();
-                        let c = crate::fold::Fold::ball_center(home, crate::ui::PILL);
+                        let c = self.fold.ball_center(home);
                         (c.x, c.y)
                     }
                 };
@@ -331,7 +333,7 @@ impl App {
                 self.tasks.save();
             }
             Sheet(section) => self.demo.as_mut().unwrap().sheet = section,
-            Calibrate => self.calibrate(CalTarget::Screen),
+            Calibrate => _ = self.start_tour(TourKind::Calibrate),
             End => {
                 self.demo.as_ref().unwrap().write_marks();
                 self.shutdown();

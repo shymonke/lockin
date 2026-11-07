@@ -19,6 +19,11 @@ pub fn warn(kind: &Kind, brainrot: bool) -> Line {
             (&format!("{d}? Not now."), "Close it and get back to the task. Next time the alarm goes off."),
             (&format!("bro opened {d}"), "close it. lock in. next time it's the siren, no cap."),
         ),
+        Kind::PhoneApp(app) => pick(
+            brainrot,
+            (&format!("{app} on your phone? Not now."), "Put the phone down and get back to the task. Next time the alarm goes off."),
+            (&format!("bro opened {app} on the phone"), "phone down. lock in. next time it's the siren."),
+        ),
         other => alarm(other, brainrot),
     }
 }
@@ -29,6 +34,11 @@ pub fn alarm(kind: &Kind, brainrot: bool) -> Line {
             brainrot,
             (&format!("{d} again"), "Second strike. Close it and come back to the task."),
             (&format!("{d} AGAIN??"), "aura -1000. scuba scuba back to the books."),
+        ),
+        Kind::PhoneApp(app) => pick(
+            brainrot,
+            (&format!("{app} on your phone again"), "Second strike. Phone face down until the break."),
+            (&format!("{app} AGAIN??"), "the phone is not the syllabus. face down. now."),
         ),
         Kind::ScreenSite(d) => pick(
             brainrot,

@@ -17,15 +17,20 @@ pub const CAUTION: Color32 = Color32::from_rgb(226, 190, 126);
 pub const ALERT: Color32 = Color32::from_rgb(227, 145, 145);
 pub const BREAK: Color32 = Color32::from_rgb(134, 182, 230);
 
-/// Timer bar background and edge for a theme.
+/// Timer bar background and edge for a theme. Every theme also gets a dark outer rim (see
+/// `crate::ui`), so the edge here is the light inner hairline that reads on dark backgrounds.
 pub fn pill_colors(t: crate::config::PillTheme) -> (Color32, Color32) {
     use crate::config::PillTheme::*;
     match t {
-        Slate => (Color32::from_rgba_unmultiplied(27, 31, 39, 248), LINE),
-        Midnight => (Color32::from_rgba_unmultiplied(8, 9, 12, 252), Color32::from_rgb(74, 82, 99)),
-        Glass => (Color32::from_rgba_unmultiplied(27, 31, 39, 140), Color32::from_rgba_unmultiplied(255, 255, 255, 46)),
+        Slate => (Color32::from_rgba_unmultiplied(27, 31, 39, 250), Color32::from_rgb(70, 78, 94)),
+        Midnight => (Color32::from_rgba_unmultiplied(8, 9, 12, 252), Color32::from_rgb(88, 97, 116)),
+        // Still see-through, but dense enough that text stays readable over a busy page.
+        Glass => (Color32::from_rgba_unmultiplied(22, 25, 32, 214), Color32::from_rgba_unmultiplied(255, 255, 255, 64)),
     }
 }
+
+/// Dark outer rim around the timer bar and ball: separates them from light backgrounds.
+pub const RIM: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 160);
 
 fn family(name: &str) -> FontFamily {
     FontFamily::Name(name.into())
@@ -95,11 +100,20 @@ pub fn install(ctx: &egui::Context) {
         v.selection.bg_fill = GAZE.linear_multiply(0.35);
         v.widgets.inactive.weak_bg_fill = RAISED;
         v.widgets.hovered.weak_bg_fill = HOVER;
+        // Fields: a flat rectangle a step darker than the card they sit on, outlined while typing.
+        v.extreme_bg_color = BG;
+        v.text_edit_bg_color = Some(BG);
+        v.selection.stroke = egui::Stroke::new(1.0, GAZE.gamma_multiply(0.8));
+        for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+            w.corner_radius = egui::CornerRadius::same(8);
+        }
         for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active] {
-            w.corner_radius = egui::CornerRadius::same(255);
             w.bg_stroke = egui::Stroke::NONE;
         }
-        style.spacing.button_padding = egui::vec2(16.0, 8.0);
+        v.window_corner_radius = egui::CornerRadius::same(12);
+        v.menu_corner_radius = egui::CornerRadius::same(8);
+        style.spacing.button_padding = egui::vec2(12.0, 6.0);
+        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
         style.text_styles.insert(egui::TextStyle::Body, FontId::proportional(14.0));
         style.text_styles.insert(egui::TextStyle::Button, FontId::proportional(14.0));
         style.animation_time = 0.18;

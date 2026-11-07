@@ -1,23 +1,37 @@
 //! Idle timer bar: after a few seconds without the mouse on it, the pill folds into a small ball
 //! drawn like the LockIn mark: a clock ring that fills with the phase, a hand at its end, and the
 //! calibration ball's blue in the middle (amber looking away, red on a blocked site or alarm).
-//! Hovering it, an alert or a quick add unfolds the pill again.
+//! Resting the mouse on it, clicking it, an alert or a quick add unfolds the pill again.
 //!
-//! The window keeps the pill's size and place the whole time: resizing it to a small square made
-//! Windows flash the old picture stretched or squeezed for a frame. Folded, it turns click-through
-//! instead, so the empty rest of the strip lets clicks pass, and hovering is read from the OS
-//! cursor.
+//! The window keeps the pill's size the whole time: resizing it to a small square made Windows
+//! flash the old picture stretched or squeezed for a frame. Instead the window's hit shape (its
+//! region) follows what is drawn: the pill, the morph, or only the ball, so the rest of the strip
+//! lets clicks through to the window below while the ball itself can be grabbed.
+//!
+//! Both the pill and the ball drag straight away (a few pixels of movement tell a drag from a
+//! click), and the window always stays whole inside the work area of its monitor (taskbar left
+//! clear, monitors at negative coordinates and their own scaling included), see `crate::bounds`.
+//! Near an edge the ball sits off-centre in the window, so it can reach the corner while the pill
+//! it unfolds into still fits on screen; the ball keeps its place on screen through unfold and
+//! fold.
 
+use crate::bounds::{self, Px};
 use crate::theme;
-use eframe::egui::{self, pos2, CornerRadius, Pos2, Rect, Stroke, StrokeKind, Ui, Vec2, ViewportCommand};
+use eframe::egui::{self, vec2, CornerRadius, Pos2, Rect, Stroke, StrokeKind, Ui, Vec2};
 use std::time::{Duration, Instant};
 
 /// Pill ⇄ ball morph time, shared with the calibration ball so both unfold alike.
 pub const MORPH: f32 = 0.45;
 /// Ball radius.
 pub const R: f32 = 11.0;
+/// The clock ball's outer edge (its backing disc) from the centre.
+pub const EXTENT: f32 = R + 5.5 + 1.75 + 3.0;
 /// Folded, a cursor within this distance of the ball's centre unfolds it.
 const HOVER: f32 = 32.0;
+/// The cursor rests this long on the ball before it unfolds, so a quick grab drags the ball.
+const DWELL: Duration = Duration::from_millis(300);
+/// Movement (physical pixels) with the button held that makes a press a drag, not a click.
+const DRAG_PX: i32 = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Stage {
@@ -27,16 +41,49 @@ pub enum Stage {
     Unfolding,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DragKind {
+    Ball,
+    Pill,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Drag {
+    kind: DragKind,
+    /// Cursor minus the dragged point (ball centre or window corner), physical pixels.
+    grab: (i32, i32),
+    start: (i32, i32),
+    moved: bool,
+}
+
 pub struct Fold {
     pub stage: Stage,
     since: Instant,
     /// Last time the cursor was over the pill (or the ball).
     touched: Instant,
+    /// Ball centre within the window (points): the pill's middle unless the ball was dragged
+    /// toward an edge.
+    pub ball: Vec2,
+    hover_from: Option<Instant>,
+    /// The ball was just dropped with the cursor still on it: no unfold until the cursor leaves.
+    hover_block: bool,
+    drag: Option<Drag>,
+    /// Hit shape last given to the window (window pixels, corner radius); `None` = whole window.
+    shape: Option<Option<(Px, i32)>>,
 }
 
 impl Default for Fold {
     fn default() -> Self {
-        Fold { stage: Stage::Open, since: Instant::now(), touched: Instant::now() }
+        Fold {
+            stage: Stage::Open,
+            since: Instant::now(),
+            touched: Instant::now(),
+            ball: crate::ui::PILL / 2.0,
+            hover_from: None,
+            hover_block: false,
+            drag: None,
+            shape: None,
+        }
     }
 }
 
@@ -45,29 +92,23 @@ fn ease(t: f32) -> f32 {
     1.0 - (1.0 - t).powi(3)
 }
 
-/// Cursor in points, from the OS so it also works while the bar is click-through.
-fn cursor(ctx: &egui::Context) -> Option<Pos2> {
-    let mut p = windows::Win32::Foundation::POINT::default();
-    // SAFETY: plain out-parameter call.
-    unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p) }.ok()?;
-    let ppp = ctx.pixels_per_point();
-    Some(pos2(p.x as f32 / ppp, p.y as f32 / ppp))
-}
-
-/// Screen point (points) → this frame's local coordinates, using where the OS has the window now.
-fn local(ui: &Ui, screen: Pos2, fallback: Pos2) -> Pos2 {
-    let at = ui.ctx().input(|i| i.viewport().inner_rect.map(|r| r.min)).unwrap_or(fallback);
-    ui.max_rect().min + (screen - at)
+/// Whether a press that has travelled `(dx, dy)` physical pixels is a drag yet.
+pub fn is_drag(dx: i32, dy: i32) -> bool {
+    dx.abs().max(dy.abs()) >= DRAG_PX
 }
 
 impl Fold {
-    /// Ball centre on screen: the middle of the pill at `home`.
-    pub fn ball_center(home: Pos2, pill: Vec2) -> Pos2 {
-        home + pill / 2.0
+    /// Ball centre on screen (points) for a window at `home`.
+    pub fn ball_center(&self, home: Pos2) -> Pos2 {
+        home + self.ball
     }
 
     pub fn is_open(&self) -> bool {
         self.stage == Stage::Open
+    }
+
+    pub fn dragging(&self) -> bool {
+        self.drag.is_some_and(|d| d.moved)
     }
 
     fn go(&mut self, stage: Stage) {
@@ -75,39 +116,156 @@ impl Fold {
         self.since = Instant::now();
     }
 
-    /// Snap back to the full pill (calibration takes the window over and restores click-through
-    /// when it hands it back).
+    /// Snap back to the full pill (calibration takes the window over). The ball keeps its place
+    /// in the bar, so the next fold goes where the last one was.
     pub fn reset(&mut self) {
         self.stage = Stage::Open;
         self.touched = Instant::now();
+        self.drag = None;
     }
 
-    /// Advance one frame; true when the full pill should be drawn. `home` is the pill's saved
-    /// outer position, `hold_open` true while something needs the full pill, `fold_after` the
-    /// idle delay (`None` = never fold), and `click_through` the user's setting, restored on
-    /// unfolding.
-    pub fn frame(&mut self, ui: &mut Ui, home: Pos2, pill: Vec2, look: &Look, hold_open: bool, fold_after: Option<Duration>, click_through: bool) -> bool {
+    /// How far folded the bar is drawn right now: 0 the pill, 1 the ball.
+    pub fn progress(&self) -> f32 {
+        let t = self.since.elapsed().as_secs_f32() / MORPH;
+        match self.stage {
+            Stage::Open => 0.0,
+            Stage::Folded => 1.0,
+            Stage::Folding => ease(t),
+            Stage::Unfolding => 1.0 - ease(t),
+        }
+    }
+
+    /// The whole window takes the mouse again (the calibration ball resizes and moves it).
+    pub fn release_shape(&mut self, hwnd: isize) {
+        if hwnd != 0 && self.shape != Some(None) {
+            bounds::set_hit_shape(hwnd, None, 0);
+            self.shape = Some(None);
+        }
+    }
+
+    /// The pill's background was pressed with the primary button at `at` (window points): it
+    /// follows the cursor once the press moves a few pixels.
+    pub fn press_pill(&mut self, hwnd: isize, at: Pos2, ppp: f32) {
+        if let Some(w) = bounds::window_rect(hwnd) {
+            let grab = ((at.x * ppp).round() as i32, (at.y * ppp).round() as i32);
+            self.drag = Some(Drag { kind: DragKind::Pill, grab, start: (w.l + grab.0, w.t + grab.1), moved: false });
+        }
+    }
+
+    /// The ball was pressed at `at` (window points).
+    fn press_ball(&mut self, hwnd: isize, at: Pos2, ppp: f32) {
+        if let Some(w) = bounds::window_rect(hwnd) {
+            let px = |v: f32| (v * ppp).round() as i32;
+            let start = (w.l + px(at.x), w.t + px(at.y));
+            let centre = (w.l + px(self.ball.x), w.t + px(self.ball.y));
+            self.drag = Some(Drag { kind: DragKind::Ball, grab: (start.0 - centre.0, start.1 - centre.1), start, moved: false });
+        }
+    }
+
+    /// Follow the cursor while the button is held; on release a ball press that never moved is a
+    /// click and unfolds it.
+    fn drag_step(&mut self, hwnd: isize, ppp: f32) {
+        let Some(mut d) = self.drag else { return };
+        let (Some(c), Some(win)) = (bounds::cursor(), bounds::window_rect(hwnd)) else { return };
+        if !bounds::primary_held() {
+            self.drag = None;
+            if d.kind == DragKind::Ball {
+                if d.moved {
+                    self.hover_block = true;
+                } else {
+                    self.touched = Instant::now();
+                    self.go(Stage::Unfolding);
+                }
+            }
+            return;
+        }
+        d.moved |= is_drag(c.0 - d.start.0, c.1 - d.start.1);
+        self.drag = Some(d);
+        if !d.moved {
+            return;
+        }
+        let target = (c.0 - d.grab.0, c.1 - d.grab.1);
+        let size = (win.w(), win.h());
+        let at = match d.kind {
+            DragKind::Pill => {
+                self.ball = crate::ui::PILL / 2.0;
+                let r = win.at(target.0, target.1);
+                bounds::clamp(r, bounds::work_area(r))
+            }
+            DragKind::Ball => {
+                let area = bounds::work_area(Px::new(target.0, target.1, 1, 1));
+                let (w, off) = bounds::fold_layout(target, (EXTENT * ppp).ceil() as i32, size, area);
+                self.ball = vec2(off.0 as f32, off.1 as f32) / ppp;
+                w
+            }
+        };
+        if (at.l, at.t) != (win.l, win.t) {
+            bounds::move_window(hwnd, at.l, at.t);
+        }
+    }
+
+    /// Advance one frame; true when the full pill should be drawn. `hwnd` is the timer bar's
+    /// window, `hold_open` true while something needs the full pill, `fold_after` the idle delay
+    /// (`None` = never fold).
+    pub fn frame(&mut self, ui: &mut Ui, hwnd: isize, pill: Vec2, look: &Look, hold_open: bool, fold_after: Option<Duration>) -> bool {
         let ctx = ui.ctx().clone();
         let now = Instant::now();
-        let t = self.since.elapsed().as_secs_f32();
-        let center = Self::ball_center(home, pill);
-        let pill_rect = Rect::from_min_size(home, pill).shrink(2.0);
-        // Folded, the hover zone around the ball stays inside the pill's rect: a cursor that
-        // unfolds the ball must also hold the pill open, or a cursor resting at the zone's edge
-        // would unfold, refold after the delay, and unfold again.
-        let hit = HOVER.min(pill_rect.height() / 2.0);
-        let over = cursor(&ctx).is_some_and(|c| match self.stage {
-            Stage::Folded => c.distance(center) <= hit,
-            _ => pill_rect.contains(c),
-        });
+        let ppp = ctx.pixels_per_point();
+        let origin = ui.max_rect().min;
+        self.drag_step(hwnd, ppp);
+        if self.drag.is_some() {
+            ctx.request_repaint();
+        } else if let Some(w) = bounds::window_rect(hwnd) {
+            // Restored from an old position, a monitor unplugged, the scaling changed: back inside.
+            let inside = bounds::clamp(w, bounds::work_area(w));
+            if inside != w {
+                bounds::move_window(hwnd, inside.l, inside.t);
+            }
+        }
+        let cursor = bounds::cursor().zip(bounds::window_rect(hwnd)).map(|(c, w)| origin + vec2((c.0 - w.l) as f32, (c.1 - w.t) as f32) / ppp);
+        let pill_rect = Rect::from_min_size(origin, pill).shrink(2.0);
+        let ball = origin + self.ball;
+        // The hover zone stays inside the pill's height: a cursor that unfolds the ball must also
+        // hold the pill open, or one resting at the zone's edge would unfold and refold forever.
+        let on_ball = cursor.is_some_and(|c| c.distance(ball) <= HOVER.min(pill_rect.height() / 2.0));
+        if !on_ball {
+            self.hover_block = false;
+        }
+        let over = match self.stage {
+            Stage::Folded => {
+                let resting = on_ball && !self.hover_block && self.drag.is_none();
+                let since = if resting { *self.hover_from.get_or_insert(now) } else { now };
+                if !resting {
+                    self.hover_from = None;
+                } else if now - since < DWELL {
+                    ctx.request_repaint_after(DWELL - (now - since));
+                }
+                resting && now - since >= DWELL
+            }
+            _ => cursor.is_some_and(|c| pill_rect.contains(c)) || self.drag.is_some(),
+        };
         if over || hold_open {
             self.touched = now;
         }
+        // A press on the ball (folded, or still mostly the ball while unfolding) grabs the ball.
+        // Judged where the button went down, not where the cursor is by the time this frame runs.
+        let press = ctx.input(|i| if i.pointer.primary_pressed() { i.pointer.press_origin() } else { None });
+        if let (Some(at), None, true) = (press, self.drag, hwnd != 0) {
+            let ballish = match self.stage {
+                Stage::Folded => true,
+                Stage::Unfolding => self.since.elapsed().as_secs_f32() < MORPH * 0.5,
+                _ => false,
+            };
+            if ballish && at.distance(ball) <= HOVER.min(pill_rect.height() / 2.0) {
+                self.go(Stage::Folded);
+                self.press_ball(hwnd, at - origin.to_vec2(), ppp);
+            }
+        }
         let p = ui.painter().clone();
-        match self.stage {
+        let (draw_pill, _k) = match self.stage {
             Stage::Open => {
                 match fold_after {
-                    Some(after) if !hold_open => {
+                    Some(after) if !hold_open && self.drag.is_none() => {
                         let idle = self.touched.elapsed();
                         if idle >= after {
                             self.go(Stage::Folding);
@@ -118,52 +276,74 @@ impl Fold {
                     }
                     _ => {}
                 }
-                true
+                (true, 0.0)
             }
             Stage::Folding | Stage::Unfolding => {
                 ctx.request_repaint();
                 if self.stage == Stage::Folding && (over || hold_open) {
                     // Changed course mid-fold: unfold from the current shape (k stays put).
-                    let back = 1.0 - ease(t / MORPH).cbrt();
+                    let back = 1.0 - ease(self.since.elapsed().as_secs_f32() / MORPH).cbrt();
                     self.stage = Stage::Unfolding;
                     self.since = now - Duration::from_secs_f32(back * MORPH);
                 }
                 let t = self.since.elapsed().as_secs_f32();
                 let k = if self.stage == Stage::Folding { ease(t / MORPH) } else { 1.0 - ease(t / MORPH) };
-                let full = Rect::from_min_size(local(ui, home, home), pill).shrink(2.0);
-                morph(&p, full, k, look.fill, look.tone, look.edge);
-                if t >= MORPH {
-                    if self.stage == Stage::Folding {
-                        ctx.send_viewport_cmd(ViewportCommand::MousePassthrough(true));
-                        self.go(Stage::Folded);
-                    } else {
-                        self.go(Stage::Open);
-                    }
+                // The pill shrinks into the ball's own disc and the clock fades in over the last
+                // part, so the folded ball takes over without a pop.
+                if look.clock {
+                    morph(&p, pill_rect, ball, k, look.fill, look.fill, look.edge, EXTENT);
+                    let mut q = p.clone();
+                    q.multiply_opacity(((k - 0.6) / 0.4).clamp(0.0, 1.0));
+                    clock_ball(&q, ball, look);
+                } else {
+                    morph(&p, pill_rect, ball, k, look.fill, look.tone, look.edge, R);
                 }
-                false
+                if t >= MORPH {
+                    let next = if self.stage == Stage::Folding { Stage::Folded } else { Stage::Open };
+                    self.go(next);
+                }
+                (false, k)
             }
             Stage::Folded => {
-                if over || hold_open {
-                    ctx.send_viewport_cmd(ViewportCommand::MousePassthrough(click_through));
+                if hold_open || (over && self.drag.is_none()) {
                     self.go(Stage::Unfolding);
                     ctx.request_repaint();
                 }
-                // Cursor polling: the ball gets no mouse events while click-through.
+                // Cursor polling for the hover (the ball sees no events once the cursor is off it).
                 ctx.request_repaint_after(Duration::from_millis(150));
-                let c = local(ui, center, home);
-                clock_ball(&p, c, look);
-                false
+                clock_ball(&p, ball, look);
+                (false, 1.0)
+            }
+        };
+        // Hit shape: what is drawn, so the empty rest of the strip lets clicks through. While
+        // morphing it stays the whole pill: reshaping the window every frame of the morph made it
+        // hitch, and the morph never leaves the pill's rect.
+        if hwnd != 0 {
+            let shape = if self.stage == Stage::Folded {
+                Rect::from_center_size(ball, Vec2::splat(EXTENT * 2.0 + 2.0))
+            } else {
+                pill_rect.expand(1.0)
+            };
+            let to_px = |v: f32| (v * ppp).round() as i32;
+            let r = shape.translate(-origin.to_vec2());
+            let px = Px { l: to_px(r.left()), t: to_px(r.top()), r: to_px(r.right()), b: to_px(r.bottom()) };
+            let want = Some((px, px.h() / 2));
+            if self.shape != Some(want) {
+                bounds::set_hit_shape(hwnd, Some(px), px.h() / 2);
+                self.shape = Some(want);
             }
         }
+        draw_pill
     }
 }
 
-/// The pill ⇄ ball morph: `k` 0 is the full pill rect, 1 the ball at its centre. The fill blends
-/// from the pill's to the ball's colour and the edge fades out on the way to the ball.
-pub fn morph(p: &egui::Painter, full: Rect, k: f32, fill: egui::Color32, ball: egui::Color32, edge: egui::Color32) {
-    let small = Rect::from_center_size(full.center(), Vec2::splat(R * 2.0));
+/// The pill ⇄ ball morph: `k` 0 is the full pill rect, 1 a disc of `radius` at `ball`. The fill
+/// blends from the pill's to `tone` and the edge fades out on the way.
+#[allow(clippy::too_many_arguments)]
+pub fn morph(p: &egui::Painter, full: Rect, ball: Pos2, k: f32, fill: egui::Color32, tone: egui::Color32, edge: egui::Color32, radius: f32) {
+    let small = Rect::from_center_size(ball, Vec2::splat(radius * 2.0));
     let rect = Rect::from_min_max(full.min.lerp(small.min, k), full.max.lerp(small.max, k));
-    p.rect_filled(rect, CornerRadius::same(255), fill.lerp_to_gamma(ball, k));
+    p.rect_filled(rect, CornerRadius::same(255), fill.lerp_to_gamma(tone, k));
     p.rect_stroke(rect, CornerRadius::same(255), Stroke::new(1.0, edge.gamma_multiply(1.0 - k)), StrokeKind::Inside);
 }
 
@@ -185,13 +365,19 @@ pub struct Look {
 /// The LockIn mark as a live clock: the phase fills the ring with round ends, a hand points at
 /// where it has reached, and the state-coloured ball sits in the middle.
 fn clock_ball(p: &egui::Painter, c: Pos2, look: &Look) {
+    // A dark rim keeps the ball readable on light pages and busy wallpapers alike.
+    let rim = Stroke::new(1.0, egui::Color32::from_black_alpha(150));
     if !look.clock {
         p.circle_filled(c, R, look.tone);
+        p.circle_stroke(c, R + 0.5, rim);
         return;
     }
     let ring_r = R + 5.5;
     let width = 3.5;
-    p.circle_filled(c, ring_r + width / 2.0 + 3.0, look.fill);
+    let disc = ring_r + width / 2.0 + 3.0;
+    p.circle_filled(c, disc, look.fill);
+    p.circle_stroke(c, disc - 0.5, rim);
+    p.circle_stroke(c, disc - 1.5, Stroke::new(1.0, look.edge));
     p.circle_stroke(c, ring_r, Stroke::new(width, theme::RAISED));
     let frac = look.progress.clamp(0.0, 1.0);
     let angle = |f: f32| -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * f;

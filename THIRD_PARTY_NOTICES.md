@@ -2,17 +2,15 @@
 
 LockIn's own code is MIT-licensed (`LICENSE`). `lockin.exe` also contains, or ships next to, the
 third-party work listed below. If you distribute a build, include this file, `LICENSE`, `models/` license
-files, `assets/fonts/PHOSPHOR-LICENSE.txt` and `vendor/WebView2Loader.LICENSE.txt`.
+files and `assets/fonts/PHOSPHOR-LICENSE.txt`.
 
 ## Bundled files
 
 | Component | Where | License | Notice |
 |---|---|---|---|
-| YuNet face detector | `models/yunet.onnx`, compiled in | MIT, Copyright (c) 2020 Shiqi Yu | `models/LICENSE-YUNET-MIT`, `models/NOTICE.md` |
-| MediaPipe Face Landmarker (mesh + blendshapes), converted to ONNX | `models/face_landmarks.onnx`, `models/face_blendshapes.onnx`, compiled in | Apache-2.0, Copyright Google LLC | `models/LICENSE-APACHE-2.0`, `models/NOTICE.md` |
+| MediaPipe Face Landmarker (face detector + mesh + blendshapes), converted to ONNX | `models/face_detector.onnx`, `models/face_landmarks.onnx`, `models/face_blendshapes.onnx`, compiled in | Apache-2.0, Copyright Google LLC | `models/LICENSE-APACHE-2.0`, `models/NOTICE.md` |
 | RTMDet-tiny (COCO), cut before NMS | `models/rtmdet.onnx`, compiled in | Apache-2.0, Copyright OpenMMLab | `models/LICENSE-APACHE-2.0`, `models/NOTICE.md` |
 | Phosphor Icons (subset) | `assets/fonts/phosphor-lockin.ttf`, compiled in | MIT, Copyright (c) 2020-2021 Phosphor Icons | `assets/fonts/PHOSPHOR-LICENSE.txt` |
-| Microsoft WebView2 loader, SDK 1.0.3800.47 (unmodified) | `vendor/WebView2Loader.dll`, shipped next to the exe | BSD-style, Copyright (C) Microsoft Corporation | `vendor/WebView2Loader.LICENSE.txt` |
 | egui default fonts: Ubuntu-Light, Hack, Noto Emoji, emoji-icon-font, egui-icons (via `epaint_default_fonts`) | compiled in | Ubuntu Font Licence 1.0, OFL-1.1, MIT | license texts in the [`epaint_default_fonts`](https://github.com/emilk/egui/tree/main/crates/epaint_default_fonts/fonts) crate |
 
 The cat illustrations and the built-in alert sounds are drawn and synthesised in code (`src/memes.rs`,
@@ -52,7 +50,6 @@ after changing dependencies.
 | chacha20 | 0.10.2 | MIT OR Apache-2.0 | https://github.com/RustCrypto/stream-ciphers |
 | color | 0.3.3 | Apache-2.0 OR MIT | https://github.com/linebender/color |
 | color_quant | 1.1.0 | MIT | https://github.com/image-rs/color_quant.git |
-| cookie | 0.18.2 | MIT OR Apache-2.0 | https://github.com/SergioBenitez/cookie-rs |
 | core_detect | 1.0.0 | MIT OR Apache-2.0 | https://github.com/thomcc/core_detect |
 | cpal | 0.18.2 | Apache-2.0 | https://github.com/RustAudio/cpal |
 | cpufeatures | 0.3.1 | MIT OR Apache-2.0 | https://github.com/RustCrypto/utils |
@@ -62,12 +59,10 @@ after changing dependencies.
 | crossbeam-utils | 0.8.23 | MIT OR Apache-2.0 | https://github.com/crossbeam-rs/crossbeam |
 | cursor-icon | 1.2.0 | MIT OR Apache-2.0 OR Zlib | https://github.com/rust-windowing/cursor-icon |
 | dasp_sample | 0.11.0 | MIT OR Apache-2.0 | https://github.com/rustaudio/sample.git |
-| deranged | 0.5.9 | MIT OR Apache-2.0 | https://github.com/jhpratt/deranged |
 | derive-new | 0.7.0 | MIT | https://github.com/nrc/derive-new |
 | document-features | 0.2.12 | MIT OR Apache-2.0 | https://github.com/slint-ui/document-features |
 | downcast-rs | 2.0.2 | MIT OR Apache-2.0 | https://github.com/marcianx/downcast-rs |
 | dpi | 0.1.2 | Apache-2.0 AND MIT | https://github.com/rust-windowing/winit |
-| dunce | 1.0.5 | CC0-1.0 OR MIT-0 OR Apache-2.0 | https://gitlab.com/kornelski/dunce |
 | dyn-clone | 1.0.20 | MIT OR Apache-2.0 | https://github.com/dtolnay/dyn-clone |
 | dyn-hash | 1.0.0 | MIT OR Apache-2.0 | https://github.com/dtolnay/dyn-hash |
 | ecolor | 0.37.0 | MIT OR Apache-2.0 | https://github.com/emilk/egui |
@@ -104,7 +99,6 @@ after changing dependencies.
 | harfrust | 0.12.0 | MIT | https://github.com/harfbuzz/harfrust |
 | hashbrown | 0.16.1 | MIT OR Apache-2.0 | https://github.com/rust-lang/hashbrown |
 | hashbrown | 0.17.1 | MIT OR Apache-2.0 | https://github.com/rust-lang/hashbrown |
-| http | 1.5.0 | MIT OR Apache-2.0 | https://github.com/hyperium/http |
 | image | 0.25.10 | MIT OR Apache-2.0 | https://github.com/image-rs/image |
 | indexmap | 2.14.2 | Apache-2.0 OR MIT | https://github.com/indexmap-rs/indexmap |
 | inventory | 0.3.25 | MIT OR Apache-2.0 | https://github.com/dtolnay/inventory |
@@ -134,7 +128,6 @@ after changing dependencies.
 | nom-language | 0.1.0 | MIT | https://github.com/rust-bakery/nom |
 | num-bigint | 0.4.8 | MIT OR Apache-2.0 | https://github.com/rust-num/num-bigint |
 | num-complex | 0.4.6 | MIT OR Apache-2.0 | https://github.com/rust-num/num-complex |
-| num-conv | 0.2.2 | MIT OR Apache-2.0 | https://github.com/jhpratt/num-conv |
 | num-integer | 0.1.47 | MIT OR Apache-2.0 | https://github.com/rust-num/num-integer |
 | num-rational | 0.4.2 | MIT OR Apache-2.0 | https://github.com/rust-num/num-rational |
 | num-traits | 0.2.19 | MIT OR Apache-2.0 | https://github.com/rust-num/num-traits |
@@ -146,7 +139,6 @@ after changing dependencies.
 | pin-project-lite | 0.2.17 | Apache-2.0 OR MIT | https://github.com/taiki-e/pin-project-lite |
 | png | 0.18.1 | MIT OR Apache-2.0 | https://github.com/image-rs/image-png |
 | polycool | 0.4.0 | MIT OR Apache-2.0 | https://github.com/linebender/kurbo |
-| powerfmt | 0.2.1 | MIT OR Apache-2.0 | https://github.com/jhpratt/powerfmt |
 | primal-check | 0.3.4 | MIT OR Apache-2.0 | https://github.com/huonw/primal |
 | proc-macro-crate | 3.5.0 | MIT OR Apache-2.0 | https://github.com/bkchr/proc-macro-crate |
 | proc-macro2 | 1.0.107 | MIT OR Apache-2.0 | https://github.com/dtolnay/proc-macro2 |
@@ -192,9 +184,6 @@ after changing dependencies.
 | tar | 0.4.46 | MIT OR Apache-2.0 | https://github.com/composefs/tar-rs |
 | thiserror | 2.0.21 | MIT OR Apache-2.0 | https://github.com/dtolnay/thiserror |
 | thiserror-impl | 2.0.21 | MIT OR Apache-2.0 | https://github.com/dtolnay/thiserror |
-| time | 0.3.55 | MIT OR Apache-2.0 | https://github.com/time-rs/time |
-| time-core | 0.1.9 | MIT OR Apache-2.0 | https://github.com/time-rs/time |
-| time-macros | 0.2.32 | MIT OR Apache-2.0 | https://github.com/time-rs/time |
 | toml_datetime | 1.1.2+spec-1.1.0 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml |
 | toml_edit | 0.25.17+spec-1.1.0 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml |
 | toml_parser | 1.1.5+spec-1.1.0 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml |
@@ -220,9 +209,6 @@ after changing dependencies.
 | vello_cpu | 0.2.0 | Apache-2.0 OR MIT | https://github.com/linebender/vello |
 | walkdir | 2.5.0 | Unlicense OR MIT | https://github.com/BurntSushi/walkdir |
 | web-time | 1.1.0 | MIT OR Apache-2.0 | https://github.com/daxpedda/web-time |
-| webview2-com | 0.39.1 | MIT | https://github.com/wravery/webview2-rs |
-| webview2-com-macros | 0.8.1 | MIT | https://github.com/wravery/webview2-rs |
-| webview2-com-sys | 0.39.1 | MIT | https://github.com/wravery/webview2-rs |
 | weezl | 0.1.12 | MIT OR Apache-2.0 | https://github.com/image-rs/weezl |
 | winapi-util | 0.1.11 | Unlicense OR MIT | https://github.com/BurntSushi/winapi-util |
 | windows | 0.62.2 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
@@ -239,11 +225,9 @@ after changing dependencies.
 | windows-sys | 0.61.2 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | windows-targets | 0.52.6 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | windows-threading | 0.2.1 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
-| windows-version | 0.1.7 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | windows_x86_64_gnu | 0.52.6 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | winit | 0.30.13 | Apache-2.0 | https://github.com/rust-windowing/winit |
 | winnow | 1.0.4 | MIT | https://github.com/winnow-rs/winnow |
-| wry | 0.57.1 | Apache-2.0 OR MIT | https://github.com/tauri-apps/wry |
 | zerocopy | 0.8.63 | BSD-2-Clause OR Apache-2.0 OR MIT | https://github.com/google/zerocopy |
 | zerocopy-derive | 0.8.63 | BSD-2-Clause OR Apache-2.0 OR MIT | https://github.com/google/zerocopy |
 | zlib-rs | 0.6.8 | Zlib | https://github.com/trifectatechfoundation/zlib-rs |

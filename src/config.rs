@@ -16,6 +16,9 @@ pub struct Pose {
     pub roll: f32,
     /// Face-box centre in normalised frame coordinates. Older settings omit this field.
     pub center: [f32; 2],
+    /// Distance between the eyes in frame heights (see `gaze_map::nearness`). 0 in settings
+    /// saved before calibration version 4.
+    pub gap: f32,
 }
 
 /// Head yaw/pitch/roll (degrees), iris x/y per eye, eye openness per eye, face area, face centre
@@ -31,27 +34,144 @@ pub struct FeatureSample {
     /// `GAZE_FEATURES` values in the order above. A `Vec` rather than an array so settings saved
     /// with an older feature set still parse; `Settings::load` drops those samples.
     pub values: Vec<f32>,
+    /// Corner-to-corner eye widths (right, left) in camera pixels: how much detail the iris
+    /// readings rest on. 0 when unknown (samples saved before version 2).
+    pub eye_px: [f32; 2],
+    /// Distance between the iris centres in frame heights (`Pose::gap`).
+    pub eye_gap: f32,
+    /// Taken while the head turned left and right with the eyes on the screen ball (the screen
+    /// step's last phase); fits how far the eyes counter-rotate.
+    pub turn: bool,
+    /// Taken while the head tipped down and up with the eyes on the ball: fits the vertical gain.
+    pub nod: bool,
+    /// The ball's spot (fractions of the monitor) for a screen look; `None` for book and away.
+    pub at: Option<[f32; 2]>,
 }
 
+/// How the calibration read its own check (the tour's last part, looks it didn't learn from),
+/// judged by the engine selected at the time.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CalScore {
+    /// Mean of the right shares for the screen, the book and looking away (0..1).
+    pub score: f32,
+    /// Median distance between where the map put the check spots and where they were, in
+    /// monitor fractions.
+    pub screen_error: Option<f32>,
+    /// Share of check looks the eyes couldn't be judged on.
+    pub unsure: f32,
+    /// The check step that read worst, and its right share.
+    pub weakest: String,
+    pub weakest_score: f32,
+    /// The engine that was judged: "New" (the only one now); older scores may name the removed
+    /// "Classic, gaze only" or "Classic, combined".
+    pub engine: String,
+}
+
+/// Calibration format: 2 added `eye_px` and the head-turn phase; 3 measures the iris's vertical
+/// position from the eye corners instead of the lid centre; 4 keeps each screen look's ball spot
+/// and the screen map fitted to them, which every engine now judges with, so older samples are
+/// dropped (their head-pose averages stay).
+pub const CAL_VERSION: u32 = 4;
+
+/// One seating position's calibration: Screen, Book and Away samples taken together.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Calibration {
     /// Legacy pose averages retained for old settings and uncalibrated fallback/posture size.
+    /// The screen pose's face area and centre also identify the position.
     pub screen: Option<Pose>,
     pub book: Option<Pose>,
     pub screen_samples: Vec<FeatureSample>,
     pub book_samples: Vec<FeatureSample>,
     pub away_samples: Vec<FeatureSample>,
+    pub version: u32,
+    /// Name of the camera the samples came from: angles, face size and eye widths only compare
+    /// within one camera. Empty in settings saved before cameras were told apart; the selected
+    /// camera claims those (`Settings::adopt_cameras`).
+    pub camera: String,
+    /// Taken in the calibration tour's leaning-back half.
+    pub lean: bool,
+    /// Gaze to monitor fitted from both halves of the tour (each half's position holds a copy).
+    pub map: Option<crate::gaze_map::ScreenMap>,
+    /// The tour's own check (sitting-up position only).
+    pub score: Option<CalScore>,
 }
 
 impl Calibration {
-    /// Samples from an older feature set cannot be compared with new ones; dropping them makes the
-    /// dashboard show those targets as not calibrated, so the user recalibrates.
-    fn drop_stale_samples(&mut self) {
-        for samples in [&mut self.screen_samples, &mut self.book_samples, &mut self.away_samples] {
-            samples.retain(|s| s.values.len() == GAZE_FEATURES);
+    /// A position from the calibration tour's samples. The head-turn and head-tip phases move the
+    /// head on purpose, so the pose averages leave them out.
+    pub fn from_tour(
+        screen: Vec<FeatureSample>,
+        book: Vec<FeatureSample>,
+        away: Vec<FeatureSample>,
+        lean: bool,
+        map: Option<crate::gaze_map::ScreenMap>,
+    ) -> Calibration {
+        let pose = |samples: &[FeatureSample]| {
+            let still: Vec<&FeatureSample> = samples.iter().filter(|s| !s.turn && !s.nod).collect();
+            (!still.is_empty()).then(|| {
+                let n = still.len() as f32;
+                let avg = |i: usize| still.iter().map(|s| s.values[i]).sum::<f32>() / n;
+                let gap = still.iter().map(|s| s.eye_gap).sum::<f32>() / n;
+                Pose { yaw: avg(0) / 70.0, pitch: avg(1) / 75.0 + 0.62, roll: avg(2), area: avg(9), center: [avg(10), avg(11)], gap }
+            })
+        };
+        Calibration {
+            screen: pose(&screen),
+            book: pose(&book),
+            screen_samples: screen,
+            book_samples: book,
+            away_samples: away,
+            version: CAL_VERSION,
+            camera: String::new(),
+            lean,
+            map,
+            score: None,
         }
     }
+
+    /// Samples from an older feature set or calibration format cannot be compared with new ones;
+    /// dropping them (and the map fitted to them) makes the dashboard show those targets as not
+    /// calibrated, so the user recalibrates.
+    fn drop_stale_samples(&mut self) {
+        let current = self.version >= CAL_VERSION;
+        for samples in [&mut self.screen_samples, &mut self.book_samples, &mut self.away_samples] {
+            samples.retain(|s| current && s.values.len() == GAZE_FEATURES);
+        }
+        if !current {
+            self.map = None;
+            self.score = None;
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.screen.is_none() && self.screen_samples.is_empty() && self.book_samples.is_empty() && self.away_samples.is_empty()
+    }
+}
+
+/// Most seating positions kept at once, per camera.
+pub const MAX_POSITIONS: usize = 3;
+
+/// Display names for the calibrated positions: the tour's leaning-back one by that name, the rest
+/// by face size in the screen pose (largest = nearest).
+pub fn position_names<'a>(cals: impl IntoIterator<Item = &'a Calibration>) -> Vec<&'static str> {
+    let cals: Vec<&Calibration> = cals.into_iter().collect();
+    let mut order: Vec<usize> = (0..cals.len()).filter(|&i| !cals[i].lean).collect();
+    let area = |i: usize| cals[i].screen.map_or(0.0, |p| p.area);
+    order.sort_by(|&a, &b| area(b).total_cmp(&area(a)));
+    let leaning = cals.iter().any(|c| c.lean);
+    let ranked: &[&str] = match order.len() {
+        1 if leaning => &["Sitting up"],
+        1 => &["Your position"],
+        2 => &["Near", "Far"],
+        _ => &["Near", "Middle", "Far"],
+    };
+    let mut names = vec!["Leaning back"; cals.len()];
+    for (rank, &i) in order.iter().enumerate() {
+        names[i] = ranked.get(rank).copied().unwrap_or("Position");
+    }
+    names
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -60,16 +180,6 @@ pub enum CameraMode {
     Interval,
     /// Two frames per second all the time.
     Always,
-}
-
-/// Which features decide screen / book / away.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub enum GazeMode {
-    /// Gaze angles first, head pose and face placement as light hints.
-    Combined,
-    /// Only the gaze angles (head plus eyes) and eyelid openness.
-    #[default]
-    GazeOnly,
 }
 
 /// Timer bar look.
@@ -127,6 +237,9 @@ pub struct Settings {
     // Camera layer
     pub camera_enabled: bool,
     pub camera_index: u32,
+    /// Name of the chosen camera: `camera_index` is re-found by it at launch, since the device
+    /// order changes when a phone camera or capture card comes and goes.
+    pub camera_name: String,
     pub camera_mode: CameraMode,
     pub check_interval_secs: u32,
     pub absent_secs: u32,
@@ -139,11 +252,26 @@ pub struct Settings {
     pub lean_ratio: f32,
     pub phone_detection: bool,
     pub phone_check_secs: u32,
-    pub calibration: Calibration,
+    /// Looking down below the screen counts as the book or desk, never as looking away, whichever
+    /// way the head turns; the phone check (while `phone_detection` is on) is what catches a phone.
+    pub down_is_book: bool,
+    /// At the start of each focus block the ball shows for two seconds at the screen centre and
+    /// the screen map is re-centred on where the eyes read (`vision::Worker::anchor`).
+    pub recentre_each_block: bool,
+    /// Phone link: answer phone automations (iOS Shortcuts, MacroDroid) on the local network.
+    pub phone_link: bool,
+    pub phone_link_port: u16,
+    /// Pairing key the phone sends with each request; made when the link is first turned on.
+    pub phone_link_key: String,
+    /// Up to `MAX_POSITIONS` calibrated seating positions: the calibration tour saves sitting up
+    /// and leaning back. Each check blends the two nearest the face's current size.
+    pub calibrations: Vec<Calibration>,
+    /// Settings saved before positions existed kept one calibration here; moved into
+    /// `calibrations` on load.
+    #[serde(skip_serializing)]
+    pub calibration: Option<Calibration>,
     /// Dashboard shows only the tracking lines, not the camera picture (privacy / screen sharing).
     pub hide_camera_image: bool,
-    /// Features the gaze classifier uses (testing switch in Settings → Camera).
-    pub gaze_mode: GazeMode,
     /// Dashboard preview draws the whole face mesh; off draws only the eye outlines and irises.
     pub preview_mesh: bool,
 
@@ -166,6 +294,9 @@ pub struct Settings {
 
     // Windows
     pub overlay_pos: Option<[f32; 2]>,
+    /// Folded ball's centre within the timer bar's window (points); off-centre after the ball was
+    /// dragged toward a screen edge. `None` = the bar's middle.
+    pub ball_offset: Option<[f32; 2]>,
     pub overlay_click_through: bool,
     /// Timer bar opacity when not hovered (0.3..1).
     pub pill_opacity: f32,
@@ -211,6 +342,7 @@ impl Default for Settings {
 
             camera_enabled: true,
             camera_index: 0,
+            camera_name: String::new(),
             camera_mode: CameraMode::Interval,
             check_interval_secs: 3,
             absent_secs: 30,
@@ -221,9 +353,14 @@ impl Default for Settings {
             lean_ratio: 1.5,
             phone_detection: true,
             phone_check_secs: 45,
-            calibration: Calibration::default(),
+            down_is_book: true,
+            recentre_each_block: true,
+            phone_link: false,
+            phone_link_port: 8787,
+            phone_link_key: String::new(),
+            calibrations: Vec::new(),
+            calibration: None,
             hide_camera_image: false,
-            gaze_mode: GazeMode::GazeOnly,
             preview_mesh: false,
 
             screen_enabled: true,
@@ -242,6 +379,7 @@ impl Default for Settings {
             brainrot: false,
 
             overlay_pos: None,
+            ball_offset: None,
             overlay_click_through: false,
             pill_opacity: 0.92,
             pill_fold: true,
@@ -295,25 +433,6 @@ impl Stats {
         let progress = (d.focus_secs as f64 / (goal_min.max(1) as f64 * 60.0) * 100.0).min(100.0) as i64;
         (progress - d.score_lost as i64).clamp(0, 100) as u32
     }
-    /// Consecutive days (ending today or yesterday) that hit the daily goal.
-    pub fn goal_streak(&self, goal_min: u32) -> u32 {
-        let goal = goal_min as u64 * 60;
-        let mut n = 0;
-        let mut expect = days_since_epoch_today();
-        for d in self.days.iter().rev() {
-            let Some(day) = parse_day(&d.date) else { break };
-            if day == expect && d.focus_secs >= goal {
-                n += 1;
-                expect -= 1;
-            } else if day == expect && n == 0 && day == days_since_epoch_today() {
-                // Today not finished yet: streak may still count from yesterday.
-                expect -= 1;
-            } else {
-                break;
-            }
-        }
-        n
-    }
 }
 
 pub(crate) fn days_since_epoch_today() -> i64 {
@@ -342,6 +461,11 @@ fn local_offset_secs() -> i64 {
     -(bias as i64) * 60
 }
 
+/// Local calendar day (`YYYY-MM-DD`) of a Unix time in seconds.
+pub fn local_day_of(unix_secs: u64) -> String {
+    civil_from_days((unix_secs as i64 + local_offset_secs()).div_euclid(86_400))
+}
+
 pub fn today_string() -> String {
     civil_from_days(days_since_epoch_today())
 }
@@ -361,18 +485,6 @@ pub(crate) fn civil_from_days(z: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-fn parse_day(s: &str) -> Option<i64> {
-    let mut it = s.split('-').map(|p| p.parse::<i64>().ok());
-    let (y, m, d) = (it.next()??, it.next()??, it.next()??);
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some(era * 146_097 + doe - 719_468)
-}
-
 pub fn data_dir() -> PathBuf {
     // `lockin --demo` points this at a throwaway folder so the user's data is never touched.
     if let Some(dir) = std::env::var_os("LOCKIN_DATA_DIR") {
@@ -382,18 +494,75 @@ pub fn data_dir() -> PathBuf {
     base.join("LockIn")
 }
 
-fn load<T: for<'de> Deserialize<'de> + Default>(name: &str) -> T {
+/// What the last `load` had to leave out, for a notice in the app (`take_load_note`).
+static LOAD_NOTE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// A note when a data file could only be read in part (or not at all) at start-up.
+pub fn take_load_note() -> Option<String> {
+    LOAD_NOTE.lock().unwrap().take()
+}
+
+fn load<T: for<'de> Deserialize<'de> + Serialize + Default>(name: &str) -> T {
     let path = data_dir().join(name);
     let Ok(bytes) = std::fs::read(&path) else { return T::default() };
-    match serde_json::from_slice(&bytes) {
-        Ok(v) => v,
-        Err(_) => {
-            // Unreadable (corrupt, or written by a build whose format this one cannot read): keep
-            // a copy before the defaults are saved over it.
-            let _ = std::fs::copy(&path, data_dir().join(format!("{name}.unreadable")));
-            T::default()
+    if let Ok(v) = serde_json::from_slice(&bytes) {
+        return v;
+    }
+    // Written by another build (a value this one doesn't know) or damaged: keep a copy, then keep
+    // every value this build can still read instead of starting over from the defaults.
+    let mut backup = data_dir().join(format!("{name}.unreadable"));
+    if backup.exists() {
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        backup = data_dir().join(format!("{name}.unreadable-{secs}"));
+    }
+    let _ = std::fs::copy(&path, &backup);
+    let backup_name = backup.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let (value, note) = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+        Ok(serde_json::Value::Object(file)) => {
+            let (v, dropped) = salvage::<T>(file);
+            (v, format!("{name}: kept everything except {} (back to defaults). The old file is saved as {backup_name}.", dropped.join(", ")))
+        }
+        _ => (T::default(), format!("{name} was damaged and couldn't be read; defaults are in use. The old file is saved as {backup_name}.")),
+    };
+    *LOAD_NOTE.lock().unwrap() = Some(note);
+    value
+}
+
+/// Settings-like value from a JSON object, field by field: each top-level value (and, for nested
+/// objects such as the shortcuts, each of their values) that deserializes is kept; the rest keep
+/// their defaults. Returns the names left out.
+fn salvage<T: for<'de> Deserialize<'de> + Serialize + Default>(file: serde_json::Map<String, serde_json::Value>) -> (T, Vec<String>) {
+    use serde_json::Value;
+    let fits = |v: &Value| serde_json::from_value::<T>(v.clone()).is_ok();
+    let mut cur = serde_json::to_value(T::default()).unwrap_or(Value::Object(Default::default()));
+    let mut dropped = Vec::new();
+    for (key, value) in file {
+        let mut trial = cur.clone();
+        trial[&key] = value.clone();
+        if fits(&trial) {
+            cur = trial;
+            continue;
+        }
+        // Field by field inside a struct such as the shortcuts (its default is an object of
+        // several fields): each readable entry is kept, entries this build doesn't know are
+        // ignored. An enum such as the sound (a one-key object, or a string) is one value.
+        let structured = cur.get(&key).and_then(Value::as_object).is_some_and(|d| d.len() > 1);
+        match value {
+            Value::Object(inner) if structured => {
+                for (sub, v) in inner {
+                    let mut trial = cur.clone();
+                    trial[&key][&sub] = v;
+                    if fits(&trial) {
+                        cur = trial;
+                    } else {
+                        dropped.push(format!("{key}.{sub}"));
+                    }
+                }
+            }
+            _ => dropped.push(key),
         }
     }
+    (serde_json::from_value(cur).unwrap_or_default(), dropped)
 }
 
 fn save<T: Serialize>(name: &str, value: &T) {
@@ -411,11 +580,71 @@ fn save<T: Serialize>(name: &str, value: &T) {
 impl Settings {
     pub fn load() -> Self {
         let mut s: Self = load("settings.json");
-        s.calibration.drop_stale_samples();
+        s.migrate();
         // Every launch starts with a clickable timer bar; click-through lasts until LockIn quits.
         s.overlay_click_through = false;
         s
     }
+
+    /// Older settings: one calibration becomes the first position; samples from an older feature
+    /// set are dropped; at most `MAX_POSITIONS` per camera.
+    pub(crate) fn migrate(&mut self) {
+        if let Some(old) = self.calibration.take() {
+            if self.calibrations.is_empty() && !old.is_empty() {
+                self.calibrations.push(old);
+            }
+        }
+        for c in &mut self.calibrations {
+            c.drop_stale_samples();
+        }
+        self.calibrations.retain(|c| !c.is_empty());
+        let mut per_camera = std::collections::HashMap::<String, usize>::new();
+        self.calibrations.retain(|c| {
+            let n = per_camera.entry(c.camera.clone()).or_default();
+            *n += 1;
+            *n <= MAX_POSITIONS
+        });
+    }
+
+    /// With the device list (`camera::list()`): select the remembered camera again by name, then
+    /// give calibrations saved before cameras were told apart to the camera in use.
+    pub fn adopt_cameras(&mut self, cameras: &[String]) {
+        match cameras.iter().position(|c| *c == self.camera_name) {
+            Some(i) => self.camera_index = i as u32,
+            // Not plugged in: keep the name so it is picked again when it comes back.
+            None if !self.camera_name.is_empty() => {}
+            None => self.camera_name = self.camera_in_use(cameras).to_string(),
+        }
+        let name = self.camera_in_use(cameras).to_string();
+        if name.is_empty() {
+            return;
+        }
+        let mut count = self.camera_slots(&name).len();
+        self.calibrations.retain_mut(|c| {
+            if !c.camera.is_empty() {
+                return true;
+            }
+            c.camera = name.clone();
+            count += 1;
+            count <= MAX_POSITIONS
+        });
+    }
+
+    /// The camera `Camera::open(camera_index)` opens (it falls back to the first one).
+    pub fn camera_in_use<'a>(&self, cameras: &'a [String]) -> &'a str {
+        cameras.get(self.camera_index as usize).or(cameras.first()).map_or("", String::as_str)
+    }
+
+    /// Indices into `calibrations` of the positions calibrated with `camera`, in stored order.
+    pub fn camera_slots(&self, camera: &str) -> Vec<usize> {
+        (0..self.calibrations.len()).filter(|&i| self.calibrations[i].camera == camera).collect()
+    }
+
+    /// The positions calibrated with `camera`: what the vision worker and dashboard work with.
+    pub fn camera_calibrations(&self, camera: &str) -> Vec<Calibration> {
+        self.calibrations.iter().filter(|c| c.camera == camera).cloned().collect()
+    }
+
     pub fn save(&self) {
         save("settings.json", self);
     }
@@ -435,24 +664,117 @@ mod tests {
     use super::*;
 
     #[test]
-    fn date_round_trip() {
-        for z in [-1000, 0, 19_000, 20_000, 20_757] {
-            assert_eq!(parse_day(&civil_from_days(z)), Some(z));
-        }
+    fn civil_dates() {
         assert_eq!(civil_from_days(0), "1970-01-01");
-        assert_eq!(parse_day("2026-10-31"), Some(20_757));
+        assert_eq!(civil_from_days(-1), "1969-12-31");
+        assert_eq!(civil_from_days(20_757), "2026-10-31");
+        assert_eq!(civil_from_days(11_016), "2000-02-29");
     }
 
     #[test]
-    fn goal_streak_counts_consecutive_goal_days_and_tolerates_unfinished_today() {
-        let today = days_since_epoch_today();
-        let day = |off: i64, mins: u64| Day { date: civil_from_days(today - off), focus_secs: mins * 60, ..Default::default() };
-        let mut st = Stats { days: vec![day(3, 200), day(2, 130), day(1, 125), day(0, 10)], ..Default::default() };
-        assert_eq!(st.goal_streak(120), 3);
-        st.days[1].focus_secs = 0;
-        assert_eq!(st.goal_streak(120), 1);
-        st.days.pop();
-        st.days.pop();
-        assert_eq!(st.goal_streak(120), 0);
+    fn calibrations_follow_their_camera_across_device_order_changes() {
+        let cal = |camera: &str, area: f32| Calibration {
+            screen: Some(Pose { area, ..Default::default() }),
+            camera: camera.into(),
+            ..Default::default()
+        };
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Saved before cameras were told apart: the camera in use claims them, up to its limit.
+        let mut s = Settings { calibrations: vec![cal("Webcam", 0.05), cal("", 0.08), cal("", 0.03), cal("", 0.02)], ..Default::default() };
+        s.adopt_cameras(&names(&["Webcam", "Camo"]));
+        assert_eq!(s.camera_name, "Webcam");
+        assert_eq!(s.camera_slots("Webcam").len(), MAX_POSITIONS);
+        assert_eq!(s.calibrations.len(), MAX_POSITIONS);
+        assert!(s.camera_calibrations("Camo").is_empty());
+        // The phone camera chosen, then plugged in ahead of the webcam: it is found by name.
+        s.calibrations.push(cal("Camo", 0.06));
+        s.camera_name = "Camo".into();
+        s.adopt_cameras(&names(&["Camo", "Webcam"]));
+        assert_eq!(s.camera_index, 0);
+        assert_eq!(s.camera_in_use(&names(&["Camo", "Webcam"])), "Camo");
+        // Unplugged: the choice is kept for when it returns.
+        s.adopt_cameras(&names(&["Webcam"]));
+        assert_eq!(s.camera_name, "Camo");
+    }
+
+    #[test]
+    fn samples_from_before_corner_referenced_eyes_are_dropped_but_poses_kept() {
+        let sample = FeatureSample { values: vec![0.0; GAZE_FEATURES], eye_px: [30.0, 30.0], ..Default::default() };
+        let cal = |version: u32| Calibration {
+            screen: Some(Pose { area: 0.05, ..Default::default() }),
+            screen_samples: vec![sample.clone()],
+            version,
+            ..Default::default()
+        };
+        let mut s = Settings { calibrations: vec![cal(2), cal(CAL_VERSION)], ..Default::default() };
+        s.migrate();
+        assert_eq!(s.calibrations.len(), 2, "positions stay, for head pose");
+        assert!(s.calibrations[0].screen_samples.is_empty());
+        assert_eq!(s.calibrations[0].screen.unwrap().area, 0.05);
+        assert_eq!(s.calibrations[1].screen_samples.len(), 1);
+    }
+
+    #[test]
+    fn a_settings_file_with_one_unknown_value_keeps_the_rest_and_the_shortcuts() {
+        // A newer or older build wrote a theme and a sound this one can't read, plus one broken
+        // shortcut: every other value, including the other shortcuts, must survive.
+        let json = serde_json::json!({
+            "focus_min": 50,
+            "pill_theme": "Neon",
+            "sound": { "Synth": "x" },
+            "blocked_sites": ["news.com"],
+            "overlay_pos": [-1500.0, 20.0],
+            "keybinds": {
+                "start_pause": { "ctrl": true, "alt": false, "shift": true, "win": false, "key": 80 },
+                "calculator": "Ctrl+C",
+                "click_through": { "ctrl": true, "alt": true, "key": 76 },
+            },
+        });
+        let serde_json::Value::Object(file) = json else { unreachable!() };
+        assert!(serde_json::from_value::<Settings>(serde_json::Value::Object(file.clone())).is_err(), "the whole file fails as one");
+        let (s, mut dropped): (Settings, _) = salvage(file);
+        dropped.sort();
+        assert_eq!(dropped, ["keybinds.calculator", "pill_theme", "sound"]);
+        assert_eq!(s.focus_min, 50);
+        assert_eq!(s.blocked_sites, ["news.com"]);
+        assert_eq!(s.overlay_pos, Some([-1500.0, 20.0]));
+        assert_eq!(s.pill_theme, PillTheme::default());
+        let k = &s.keybinds;
+        assert_eq!(k.start_pause, Some(crate::hotkeys::Binding { ctrl: true, shift: true, key: 80, ..Default::default() }));
+        assert_eq!(k.click_through, Some(crate::hotkeys::Binding { ctrl: true, alt: true, key: 76, ..Default::default() }));
+        assert_eq!(k.calculator, crate::hotkeys::Keybinds::default().calculator);
+        assert_eq!(k.brb, crate::hotkeys::Keybinds::default().brb, "missing entries take their defaults");
+    }
+
+    #[test]
+    fn shortcuts_from_a_newer_build_keep_every_readable_entry() {
+        // A newer build added an action this one doesn't know and wrote one shortcut in a format
+        // this one can't read: the custom and explicitly unbound shortcuts must survive.
+        let json = serde_json::json!({
+            "keybinds": {
+                "start_pause": { "ctrl": true, "shift": true, "key": 80 },
+                "calculator": "Ctrl+C",
+                "brb": null,
+                "future_action": { "ctrl": true, "key": 70 },
+            },
+        });
+        let serde_json::Value::Object(file) = json else { unreachable!() };
+        let (s, dropped): (Settings, _) = salvage(file);
+        assert_eq!(dropped, ["keybinds.calculator"]);
+        let k = &s.keybinds;
+        let defaults = crate::hotkeys::Keybinds::default();
+        assert_eq!(k.start_pause, Some(crate::hotkeys::Binding { ctrl: true, shift: true, key: 80, ..Default::default() }));
+        assert_eq!(k.brb, None, "an explicit unbind stays unbound");
+        assert_eq!(k.calculator, defaults.calculator);
+        assert_eq!(k.open, defaults.open, "missing entries take their defaults");
+    }
+
+    #[test]
+    fn settings_from_before_shortcuts_existed_load_whole() {
+        // 0.1.0 had no keybinds, fold or theme fields.
+        let old = r#"{"focus_min":45,"short_break_min":7,"overlay_pos":[100.0,12.0],"pill_opacity":0.7,"tour_done":true}"#;
+        let s: Settings = serde_json::from_str(old).unwrap();
+        assert_eq!((s.focus_min, s.short_break_min, s.pill_opacity, s.tour_done), (45, 7, 0.7, true));
+        assert_eq!(s.keybinds, crate::hotkeys::Keybinds::default());
     }
 }

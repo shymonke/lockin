@@ -222,8 +222,73 @@ struct Ctx {
     hook: Cell<Option<HHOOK>>,
     /// Mouse binds in force (the hook reads them on every event, so no lock there).
     mouse: RefCell<Vec<(Hotkey, Binding)>>,
-    /// A bound button's down was swallowed; swallow its up too so apps never see half a click.
-    eaten_up: Cell<Option<u32>>,
+    /// Which buttons' downs were swallowed, so only their ups are swallowed too.
+    swallowed: Cell<Swallowed>,
+}
+
+/// Per-button record of swallowed downs (middle, Mouse 4, Mouse 5). A button's up is swallowed
+/// only when its own last down was: an up whose down reached an app must reach it too, or that
+/// app keeps the button "held" (a stuck drag, a frozen-looking window).
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct Swallowed(u8);
+
+impl Swallowed {
+    fn bit(key: u32) -> u8 {
+        match key {
+            VK_MBUTTON => 1,
+            VK_XBUTTON1 => 2,
+            VK_XBUTTON2 => 4,
+            _ => 0,
+        }
+    }
+}
+
+/// What the hook does with one middle/side button or wheel event.
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    /// Let it through to the window under the cursor.
+    Pass,
+    /// Swallow it and run this action.
+    Fire(Hotkey),
+    /// Swallow it: Settings is recording a shortcut and this is the input.
+    Capture(Binding),
+    /// Swallow it: the up of a swallowed down.
+    Eat,
+}
+
+/// The hook's decision for `input` (the pressed key and the modifiers held), given the binds in
+/// force and whether Settings is recording. Pure, so the pass-through rules are testable.
+fn decide(swallowed: &mut Swallowed, input: Binding, down: bool, recording: bool, binds: &[(Hotkey, Binding)]) -> Verdict {
+    let bit = Swallowed::bit(input.key);
+    if !down {
+        let eaten = swallowed.0 & bit != 0;
+        swallowed.0 &= !bit;
+        return if eaten { Verdict::Eat } else { Verdict::Pass };
+    }
+    // A new down: whatever happened to this button's last up, this press starts clean.
+    swallowed.0 &= !bit;
+    let wheel = matches!(input.key, WHEEL_UP | WHEEL_DOWN);
+    let verdict = if recording {
+        // Recording: the wheel reaches the Settings window fine; buttons are captured here.
+        if wheel {
+            Verdict::Pass
+        } else {
+            Verdict::Capture(input)
+        }
+    } else {
+        binds.iter().find(|(_, b)| *b == input).map_or(Verdict::Pass, |(hk, _)| Verdict::Fire(*hk))
+    };
+    if verdict != Verdict::Pass {
+        swallowed.0 |= bit;
+    }
+    verdict
+}
+
+/// The mouse hook is needed while a mouse shortcut is bound, while Settings records one, and
+/// until every press it held back has had its release held back too (recording can end, or the
+/// binding go, between a button's press and its release).
+fn hook_needed(mouse_binds: bool, recording: bool, swallowed: Swallowed) -> bool {
+    mouse_binds || recording || swallowed != Swallowed::default()
 }
 
 thread_local! {
@@ -269,10 +334,9 @@ unsafe fn apply(registered: &mut Vec<i32>) {
     let mouse: Vec<_> = binds.into_iter().filter(|(_, b)| b.is_mouse()).collect();
     CTX.with_borrow(|c| {
         let Some(c) = c else { return };
-        // Recording needs the hook too: it captures the buttons the page cannot see.
-        match (mouse.is_empty() && !paused, c.hook.get()) {
-            (false, None) => c.hook.set(SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), None, 0).ok()),
-            (true, Some(h)) => {
+        match (hook_needed(!mouse.is_empty(), paused, c.swallowed.get()), c.hook.get()) {
+            (true, None) => c.hook.set(SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), None, 0).ok()),
+            (false, Some(h)) => {
                 let _ = UnhookWindowsHookEx(h);
                 c.hook.set(None);
             }
@@ -305,40 +369,41 @@ unsafe extern "system" fn mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
             if key != 0 {
                 let eat = CTX.with_borrow(|c| {
                     let Some(c) = c else { return false };
-                    if !down {
-                        return c.eaten_up.get() == Some(key) && { c.eaten_up.set(None); true };
-                    }
-                    let now = Binding {
+                    let input = Binding {
                         ctrl: held(VK_CONTROL.0),
                         alt: held(VK_MENU.0),
                         shift: held(VK_SHIFT.0),
                         win: held(VK_LWIN.0) || held(VK_RWIN.0),
                         key,
                     };
-                    if PAUSED.load(Ordering::Acquire) {
-                        // Recording: the wheel reaches the page fine; buttons are captured here.
-                        if matches!(key, WHEEL_UP | WHEEL_DOWN) {
-                            return false;
+                    let mut swallowed = c.swallowed.get();
+                    let verdict = decide(&mut swallowed, input, down, PAUSED.load(Ordering::Acquire), &c.mouse.borrow());
+                    c.swallowed.set(swallowed);
+                    match verdict {
+                        Verdict::Pass => false,
+                        Verdict::Eat => {
+                            // The last held-back release is in: drop the hook if nothing else needs it.
+                            if !hook_needed(!c.mouse.borrow().is_empty(), PAUSED.load(Ordering::Acquire), swallowed) {
+                                rebind();
+                            }
+                            true
                         }
-                        {
-                            let mut cap = CAPTURED.lock().unwrap();
-                            *cap = (cap.0.wrapping_add(1), Some(now));
-                        }
-                        c.eaten_up.set(Some(key));
-                        (c.wake)();
-                        return true;
-                    }
-                    let hit = c.mouse.borrow().iter().find(|(_, b)| *b == now).map(|(hk, _)| *hk);
-                    if let Some(hk) = hit {
-                        if !matches!(key, WHEEL_UP | WHEEL_DOWN) {
-                            c.eaten_up.set(Some(key));
+                        Verdict::Capture(b) => {
+                            {
+                                let mut cap = CAPTURED.lock().unwrap();
+                                *cap = (cap.0.wrapping_add(1), Some(b));
+                            }
+                            (c.wake)();
+                            true
                         }
                         // The hook must return quickly: the app thread does the work.
-                        if c.tx.send(hk).is_ok() {
-                            (c.wake)();
+                        Verdict::Fire(hk) => {
+                            if c.tx.send(hk).is_ok() {
+                                (c.wake)();
+                            }
+                            true
                         }
                     }
-                    hit.is_some()
                 });
                 if eat {
                     return LRESULT(1);
@@ -355,7 +420,7 @@ pub fn spawn(tx: Sender<Hotkey>, wake: Box<dyn Fn() + Send>, binds: &Keybinds) {
         .name("hotkeys".into())
         .spawn(move || unsafe {
             CTX.with_borrow_mut(|c| {
-                *c = Some(Ctx { tx, wake, hook: Cell::new(None), mouse: RefCell::new(Vec::new()), eaten_up: Cell::new(None) })
+                *c = Some(Ctx { tx, wake, hook: Cell::new(None), mouse: RefCell::new(Vec::new()), swallowed: Cell::new(Swallowed::default()) })
             });
             let mut registered = Vec::new();
             let mut msg = MSG::default();
@@ -398,5 +463,50 @@ mod tests {
         assert_eq!(k.get(Hotkey::Settings), None);
         assert_eq!(k.get(Hotkey::Brb), None);
         assert!(k.get(Hotkey::Camera).is_some());
+    }
+
+    const X1: Binding = Binding { ctrl: false, alt: false, shift: false, win: false, key: VK_XBUTTON1 };
+    const X2: Binding = Binding { ctrl: false, alt: false, shift: false, win: false, key: VK_XBUTTON2 };
+
+    #[test]
+    fn unbound_side_buttons_pass_through_both_ways() {
+        let mut s = Swallowed::default();
+        let binds = [(Hotkey::Calculator, Binding { ctrl: true, ..X1 }), (Hotkey::StartPause, Binding { key: WHEEL_DOWN, ..X1 })];
+        for input in [X1, X2, Binding { key: VK_MBUTTON, ..X1 }, Binding { key: WHEEL_UP, ..X1 }] {
+            assert_eq!(decide(&mut s, input, true, false, &binds), Verdict::Pass, "{input:?}");
+            assert_eq!(decide(&mut s, input, false, false, &binds), Verdict::Pass, "{input:?}");
+        }
+        // Mouse 4 with Ctrl is the bind; Mouse 4 alone is not.
+        assert_eq!(decide(&mut s, Binding { ctrl: true, ..X1 }, true, false, &binds), Verdict::Fire(Hotkey::Calculator));
+        assert_eq!(decide(&mut s, Binding { ctrl: true, ..X1 }, false, false, &binds), Verdict::Eat);
+    }
+
+    #[test]
+    fn an_up_is_swallowed_only_after_its_own_down_was() {
+        let binds = [(Hotkey::Brb, X1)];
+        let mut s = Swallowed::default();
+        // Bound press swallowed; the bind is removed while held; the next press passes, so its
+        // up must pass too (a swallowed up would leave the app holding Mouse 4).
+        assert_eq!(decide(&mut s, X1, true, false, &binds), Verdict::Fire(Hotkey::Brb));
+        assert_eq!(decide(&mut s, X1, true, false, &[]), Verdict::Pass);
+        assert_eq!(decide(&mut s, X1, false, false, &[]), Verdict::Pass);
+        // Two buttons at once keep separate records.
+        assert_eq!(decide(&mut s, X1, true, false, &binds), Verdict::Fire(Hotkey::Brb));
+        assert_eq!(decide(&mut s, X2, true, false, &binds), Verdict::Pass);
+        assert_eq!(decide(&mut s, X2, false, false, &binds), Verdict::Pass);
+        assert_eq!(decide(&mut s, X1, false, false, &binds), Verdict::Eat);
+        assert_eq!(s, Swallowed::default());
+    }
+
+    #[test]
+    fn recording_captures_buttons_but_not_the_wheel() {
+        let mut s = Swallowed::default();
+        assert_eq!(decide(&mut s, X2, true, true, &[]), Verdict::Capture(X2));
+        // Recording ends (the window lost focus) before the release: the hook stays for the
+        // release and swallows it (its press was), then may go.
+        assert!(hook_needed(false, false, s));
+        assert_eq!(decide(&mut s, X2, false, false, &[]), Verdict::Eat);
+        assert!(!hook_needed(false, false, s));
+        assert_eq!(decide(&mut s, Binding { key: WHEEL_DOWN, ..X1 }, true, true, &[]), Verdict::Pass);
     }
 }

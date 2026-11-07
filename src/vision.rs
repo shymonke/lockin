@@ -1,25 +1,31 @@
-//! Camera L1 (YuNet face box + MediaPipe Face Landmarker mesh and blendshapes), L2 (RTMDet-tiny
-//! person/phone), guided calibration and the dashboard preview feed. Models and camera frames stay
-//! in memory.
+//! Camera L1 (MediaPipe Face Landmarker: BlazeFace face detector, then the mesh and blendshapes), L2 (RTMDet-tiny
+//! person/phone), per-frame tracking quality, the calibration tour (calibrating and Check tracking) and the
+//! dashboard preview feed. Models and camera frames stay in memory.
 
 use crate::camera::{self, Camera, Frame};
 use crate::config::{Calibration, FeatureSample, Pose};
-use crate::policy::{classify_gaze, classify_gaze_features, CamObs, Gaze};
-use image::codecs::jpeg::JpegEncoder;
-use image::ExtendedColorType;
+use crate::policy::{sample_issue, select_position, CamObs, Decision, Gaze, Issue, Quality, Signals, Unsure, CAL_QUALITY};
 use serde::Serialize;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tract_onnx::prelude::*;
 
-static YUNET: &[u8] = include_bytes!("../models/yunet.onnx");
+static FACE_DETECTOR: &[u8] = include_bytes!("../models/face_detector.onnx");
 static MESH_MODEL: &[u8] = include_bytes!("../models/face_landmarks.onnx");
 static BLENDSHAPES: &[u8] = include_bytes!("../models/face_blendshapes.onnx");
 static RTMDET: &[u8] = include_bytes!("../models/rtmdet.onnx");
 
-const FACE_W: usize = 256;
-const FACE_H: usize = 192;
+/// BlazeFace short-range input side (square, letterboxed).
+const FACE_DET: usize = 128;
+/// Anchors per layer group: stride 8 on a 16x16 grid (2 per cell), then three stride-16 layers on
+/// 8x8 merged into one 6-per-cell group (MediaPipe `face_detection_short_range.pbtxt`).
+const FACE_ANCHORS: [(usize, usize); 2] = [(8, 2), (16, 6)];
+const FACE_ANCHOR_COUNT: usize = 896;
+/// MediaPipe's `min_score_thresh` for the Face Landmarker detector.
+const FACE_MIN_SCORE: f32 = 0.5;
+/// Weighted NMS: detections overlapping the best this much are averaged into it.
+const FACE_NMS_IOU: f32 = 0.3;
 const MESH: usize = 256;
 const MESH_POINTS: usize = 478;
 const DET: usize = 416;
@@ -45,19 +51,20 @@ pub struct Face {
     pub score: f32,
     /// Box in normalised [0,1] frame coordinates: x, y, w, h.
     pub rect: [f32; 4],
-    /// Right eye, left eye, nose, right mouth, left mouth in normalised frame coordinates.
-    pub landmarks: [[f32; 2]; 5],
+    /// Right eye, left eye, nose tip, mouth centre in normalised frame coordinates (BlazeFace's
+    /// first four keypoints; from the mesh, the iris centres, nose tip and mouth-corner midpoint).
+    pub landmarks: [[f32; 2]; 4],
     aspect: f32,
 }
 
 impl Face {
-    fn metric_points(&self) -> [[f32; 2]; 5] {
+    fn metric_points(&self) -> [[f32; 2]; 4] {
         self.landmarks.map(|p| [p[0] * self.aspect, p[1]])
     }
 
     /// Legacy pose ratios are retained so old settings and the uncalibrated fallback behave as before.
     pub fn pose(&self) -> Pose {
-        let [re, le, nose, rm, lm] = self.metric_points();
+        let [re, le, nose, mouth] = self.metric_points();
         let eye = [(re[0] + le[0]) / 2.0, (re[1] + le[1]) / 2.0];
         let roll = (le[1] - re[1]).atan2(le[0] - re[0]);
         let rotate = |p: [f32; 2]| {
@@ -65,9 +72,9 @@ impl Face {
             let (x, y) = (p[0] - eye[0], p[1] - eye[1]);
             [x * c - y * s + eye[0], x * s + y * c + eye[1]]
         };
-        let (re, le, nose, rm, lm) = (rotate(re), rotate(le), rotate(nose), rotate(rm), rotate(lm));
+        let (re, le, nose, mouth) = (rotate(re), rotate(le), rotate(nose), rotate(mouth));
         let eye = [(re[0] + le[0]) / 2.0, (re[1] + le[1]) / 2.0];
-        let mouth_y = (rm[1] + lm[1]) / 2.0;
+        let mouth_y = mouth[1];
         let eye_dist = (le[0] - re[0]).abs().max(1e-4);
         Pose {
             yaw: (nose[0] - eye[0]) / eye_dist,
@@ -78,108 +85,202 @@ impl Face {
                 self.rect[0] + self.rect[2] * 0.5,
                 self.rect[1] + self.rect[3] * 0.5,
             ],
+            // Metric points are in frame heights (x scaled by the aspect ratio).
+            gap: eye_dist,
         }
     }
 }
 
-pub struct FaceModel(Plan);
+/// BlazeFace short-range from `face_landmarker.task`, with its SSD anchors.
+pub struct FaceModel {
+    plan: Plan,
+    /// Anchor centres in the 128x128 input, normalised.
+    anchors: Vec<[f32; 2]>,
+}
 
 impl FaceModel {
     pub fn load() -> TractResult<Self> {
-        Ok(Self(load(YUNET, &[1, 3, FACE_H, FACE_W])?))
+        let mut anchors = Vec::with_capacity(FACE_ANCHOR_COUNT);
+        for (stride, per_cell) in FACE_ANCHORS {
+            let cells = FACE_DET / stride;
+            for y in 0..cells {
+                for x in 0..cells {
+                    let c = [(x as f32 + 0.5) / cells as f32, (y as f32 + 0.5) / cells as f32];
+                    anchors.extend(std::iter::repeat_n(c, per_cell));
+                }
+            }
+        }
+        debug_assert_eq!(anchors.len(), FACE_ANCHOR_COUNT);
+        Ok(Self { plan: load(FACE_DETECTOR, &[1, FACE_DET, FACE_DET, 3])?, anchors })
     }
 
+    /// The most confident face, as MediaPipe's detector graph finds it: the frame letterboxed into
+    /// 128x128 (RGB in -1..1), boxes decoded against the anchors, overlapping boxes averaged by
+    /// score (weighted NMS), letterbox removed.
     pub fn detect(&self, f: &Frame) -> TractResult<Option<Face>> {
-        let scale = (FACE_W as f32 / f.width as f32).min(FACE_H as f32 / f.height as f32);
-        let (nw, nh) = (
-            (f.width as f32 * scale) as usize,
-            (f.height as f32 * scale) as usize,
-        );
-        let mut data = vec![0f32; 3 * FACE_H * FACE_W];
-        let plane = FACE_H * FACE_W;
-        for y in 0..nh {
-            let sy = (y * f.height / nh).min(f.height - 1);
-            for x in 0..nw {
-                let sx = (x * f.width / nw).min(f.width - 1);
-                let p = &f.bgra[(sy * f.width + sx) * 4..];
-                let i = y * FACE_W + x;
-                data[i] = p[0] as f32;
-                data[plane + i] = p[1] as f32;
-                data[2 * plane + i] = p[2] as f32;
+        let n = FACE_DET as f32;
+        let (fw, fh) = (f.width as f32, f.height as f32);
+        // Letterbox: the long side fills the input, the short side is centred with black bars.
+        let scale = n / fw.max(fh);
+        let (cw, ch) = (fw * scale / n, fh * scale / n);
+        let (ox, oy) = ((1.0 - cw) * 0.5, (1.0 - ch) * 0.5);
+        // A 1280-wide frame shrinks 10x: average a few points per input pixel instead of one.
+        let step = 1.0 / scale;
+        let taps = (step.ceil() as usize).clamp(1, 4);
+        let mut data = vec![-1f32; FACE_DET * FACE_DET * 3];
+        for y in 0..FACE_DET {
+            let v = (y as f32 + 0.5) / n;
+            if v < oy || v >= oy + ch {
+                continue;
             }
-        }
-        let input = Tensor::from_shape(&[1, 3, FACE_H, FACE_W], &data)?;
-        let out = self.0.run(tvec!(input.into()))?;
-        let (cw, ch) = (nw as f32, nh as f32);
-        let mut best: Option<Face> = None;
-        for (k, stride) in [8usize, 16, 32].into_iter().enumerate() {
-            let cls = floats(&out[k])?;
-            let obj = floats(&out[3 + k])?;
-            let bbox = floats(&out[6 + k])?;
-            let kps = floats(&out[9 + k])?;
-            let cols = FACE_W / stride;
-            for idx in 0..cls.len() {
-                let score = (cls[idx].clamp(0.0, 1.0) * obj[idx].clamp(0.0, 1.0)).sqrt();
-                if score < 0.6 || best.is_some_and(|b| b.score >= score) {
+            for x in 0..FACE_DET {
+                let u = (x as f32 + 0.5) / n;
+                if u < ox || u >= ox + cw {
                     continue;
                 }
-                let (r, c) = ((idx / cols) as f32, (idx % cols) as f32);
-                let s = stride as f32;
-                let b = &bbox[idx * 4..idx * 4 + 4];
-                let (cx, cy) = ((c + b[0]) * s, (r + b[1]) * s);
-                let (w, h) = (b[2].exp() * s, b[3].exp() * s);
-                let mut landmarks = [[0f32; 2]; 5];
-                for (n, l) in landmarks.iter_mut().enumerate() {
-                    *l = [
-                        (kps[idx * 10 + 2 * n] + c) * s / cw,
-                        (kps[idx * 10 + 2 * n + 1] + r) * s / ch,
-                    ];
+                let (sx, sy) = ((u - ox) / cw * fw, (v - oy) / ch * fh);
+                let mut rgb = [0f32; 3];
+                for ty in 0..taps {
+                    for tx in 0..taps {
+                        let dx = ((tx as f32 + 0.5) / taps as f32 - 0.5) * step;
+                        let dy = ((ty as f32 + 0.5) / taps as f32 - 0.5) * step;
+                        let p = sample_bilinear(f, sx + dx - 0.5, sy + dy - 0.5);
+                        for c in 0..3 {
+                            rgb[c] += p[c];
+                        }
+                    }
                 }
-                best = Some(Face {
-                    score,
-                    rect: [(cx - w / 2.0) / cw, (cy - h / 2.0) / ch, w / cw, h / ch],
-                    landmarks,
-                    aspect: f.width as f32 / f.height as f32,
-                });
+                let k = 2.0 / (taps * taps) as f32;
+                data[(y * FACE_DET + x) * 3..][..3].copy_from_slice(&rgb.map(|c| c * k - 1.0));
             }
         }
-        Ok(best)
+        let out = self.plan.run(tvec!(Tensor::from_shape(&[1, FACE_DET, FACE_DET, 3], &data)?.into()))?;
+        // Regressors [1, 896, 16] and scores [1, 896, 1]; tf2onnx does not keep TFLite's order.
+        let (mut boxes, mut logits) = (None, None);
+        for t in out.iter() {
+            match t.shape().last() {
+                Some(16) => boxes = Some(floats(t)?),
+                Some(1) => logits = Some(floats(t)?),
+                _ => {}
+            }
+        }
+        let (Some(boxes), Some(logits)) = (boxes, logits) else {
+            return Err(std::io::Error::other("unexpected face detector output").into());
+        };
+        if boxes.len() < FACE_ANCHOR_COUNT * 16 || logits.len() < FACE_ANCHOR_COUNT {
+            return Err(std::io::Error::other("unexpected face detector output").into());
+        }
+        // Box (x0, y0, x1, y1) and keypoints in the letterboxed input, normalised.
+        let decode = |i: usize| {
+            let r = &boxes[i * 16..][..16];
+            let a = self.anchors[i];
+            let (cx, cy) = (r[0] / n + a[0], r[1] / n + a[1]);
+            let (w, h) = (r[2] / n, r[3] / n);
+            let kp: [[f32; 2]; 4] = std::array::from_fn(|k| [r[4 + 2 * k] / n + a[0], r[5 + 2 * k] / n + a[1]]);
+            ([cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0], kp)
+        };
+        let score = |i: usize| 1.0 / (1.0 + (-logits[i].clamp(-100.0, 100.0)).exp());
+        let Some(best) = (0..FACE_ANCHOR_COUNT)
+            .filter(|&i| score(i) >= FACE_MIN_SCORE)
+            .max_by(|&a, &b| score(a).total_cmp(&score(b)))
+        else {
+            return Ok(None);
+        };
+        let (top, _) = decode(best);
+        let iou = |b: &[f32; 4]| {
+            let iw = (top[2].min(b[2]) - top[0].max(b[0])).max(0.0);
+            let ih = (top[3].min(b[3]) - top[1].max(b[1])).max(0.0);
+            let inter = iw * ih;
+            let area = |r: &[f32; 4]| (r[2] - r[0]) * (r[3] - r[1]);
+            inter / (area(&top) + area(b) - inter).max(1e-9)
+        };
+        let (mut sum_box, mut sum_kp, mut total) = ([0f32; 4], [[0f32; 2]; 4], 0f32);
+        for i in (0..FACE_ANCHOR_COUNT).filter(|&i| score(i) >= FACE_MIN_SCORE) {
+            let (b, kp) = decode(i);
+            if iou(&b) < FACE_NMS_IOU {
+                continue;
+            }
+            let s = score(i);
+            total += s;
+            for d in 0..4 {
+                sum_box[d] += b[d] * s;
+                sum_kp[d][0] += kp[d][0] * s;
+                sum_kp[d][1] += kp[d][1] * s;
+            }
+        }
+        // Back from the letterboxed input to frame coordinates.
+        let unbox = |x: f32, y: f32| [(x - ox) / cw, (y - oy) / ch];
+        let b = sum_box.map(|v| v / total);
+        let [x0, y0] = unbox(b[0], b[1]);
+        let [x1, y1] = unbox(b[2], b[3]);
+        Ok(Some(Face {
+            score: score(best),
+            rect: [x0, y0, x1 - x0, y1 - y0],
+            landmarks: sum_kp.map(|p| unbox(p[0] / total, p[1] / total)),
+            aspect: fw / fh,
+        }))
     }
 }
 
-#[derive(Clone, Serialize)]
+/// One eye as the preview draws it: lid contour and iris centre in normalised frame coordinates
+/// (0..1, not mirrored), iris radius in frame widths.
+#[derive(Clone, Debug, Serialize)]
 pub struct EyeOverlay {
     pub contour: Vec<[f32; 2]>,
     pub iris: [f32; 2],
     pub iris_r: f32,
+    /// Lid gap over eye width.
     pub open: f32,
+    /// Eye width, corner to corner, in camera pixels: the detail the iris reading rests on.
+    pub px: f32,
 }
 
-#[derive(Clone, Default, Serialize)]
+/// What the preview draws over the picture and its readout shows. Coordinates are normalised
+/// frame coordinates (0..1), not mirrored.
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct Overlay {
+    /// Face box: x, y, w, h.
     pub face: Option<[f32; 4]>,
+    /// The 478 mesh points with "Show the full face mesh" on (the detector's 4 keypoints without a
+    /// mesh), else empty.
     pub landmarks: Vec<[f32; 2]>,
+    /// Image-left eye (the subject's right) first.
     pub eyes: Vec<EyeOverlay>,
+    /// Head yaw, pitch (positive = down), roll in degrees.
     pub head: Option<[f32; 3]>,
+    /// The irises' turn in the eye, -1..1 each way (x right, y down); no head angle.
     pub gaze: Option<[f32; 2]>,
     /// Gaze yaw and pitch in degrees (head plus eyes), what the classifier steers by.
     pub gaze_deg: Option<[f32; 2]>,
+    /// "screen", "book", "away", "absent", or "checking" when the look couldn't be judged (the
+    /// label held); `None` without a face reading at all.
     pub label: Option<String>,
     pub confidence: f32,
+    /// What decided the label and which calibrated position it used.
+    pub why: Option<String>,
+    /// This frame's tracking quality; `None` without a face.
+    pub quality: Option<Quality>,
+    /// The label was withheld because `quality` was too poor.
+    pub low_quality: bool,
     pub person: Option<f32>,
     pub phone: Option<f32>,
     pub l1_ms: f32,
 }
 
+/// One preview frame: the camera picture downscaled to at most `PREVIEW_W` wide (aspect kept),
+/// RGBA8 rows top-down, `width * height * 4` bytes, not mirrored.
 pub struct PreviewFrame {
     pub seq: u64,
-    pub jpeg: Vec<u8>,
+    pub rgba: Arc<Vec<u8>>,
     pub width: u32,
     pub height: u32,
     pub overlay: Overlay,
 }
 
 pub type PreviewSlot = Arc<Mutex<Option<PreviewFrame>>>;
+
+/// Widest preview picture, pixels.
+pub const PREVIEW_W: usize = 640;
 
 #[derive(Clone)]
 struct EyeMeasure {
@@ -200,6 +301,8 @@ pub(crate) struct Mesh {
     /// Eye-look blendshapes averaged over both eyes: horizontal (out minus in, signed so both eyes
     /// agree) and vertical (up minus down). `None` when the blendshape model was skipped.
     look: Option<[f32; 2]>,
+    /// The mesh model's face presence, as a probability (over 0.5, or there is no mesh).
+    presence: f32,
 }
 
 impl Mesh {
@@ -220,8 +323,8 @@ impl Mesh {
         ]
     }
 
-    /// Face box and YuNet-style five landmarks (eyes = iris centres, nose tip, mouth corners)
-    /// taken from the mesh, in normalised frame coordinates.
+    /// Face box and the detector's four keypoints (eyes = iris centres, nose tip, mouth-corner
+    /// midpoint) taken from the mesh, in normalised frame coordinates.
     pub(crate) fn face_box(&self, score: f32, aspect: f32) -> Face {
         let mut min = [f32::INFINITY; 2];
         let mut max = [f32::NEG_INFINITY; 2];
@@ -234,7 +337,10 @@ impl Mesh {
         Face {
             score,
             rect: [min[0], min[1], max[0] - min[0], max[1] - min[1]],
-            landmarks: [468, 473, 1, 61, 291].map(|i| self.points[i]),
+            landmarks: {
+                let [rm, lm] = [61, 291].map(|i| self.points[i]);
+                [self.points[468], self.points[473], self.points[1], [(rm[0] + lm[0]) * 0.5, (rm[1] + lm[1]) * 0.5]]
+            },
             aspect,
         }
     }
@@ -323,6 +429,7 @@ fn eye_measure(
     p: &impl Fn(usize) -> [f32; 3],
     to_frame: &impl Fn(f32, f32) -> [f32; 2],
     crop_px_to_frame_w: f32,
+    frame_w: f32,
 ) -> Option<EyeMeasure> {
     let mut min = [f32::INFINITY; 2];
     let mut max = [f32::NEG_INFINITY; 2];
@@ -337,10 +444,13 @@ fn eye_measure(
     let iris = p(idx.iris);
     let (upper, lower) = (p(idx.upper)[1], p(idx.lower)[1]);
     let iris_x = ((iris[0] - min[0]) / width).clamp(-0.25, 1.25);
-    // Normalising by the instantaneous lid gap makes blinks look like huge gaze shifts.
-    // Measure vertical iris displacement from the lid centre in eye-width units instead;
-    // the factor maps the normal visible eye range approximately onto 0..1.
-    let iris_y = (0.5 + (iris[1] - (upper + lower) * 0.5) / width * 3.0).clamp(-0.25, 1.25);
+    // Vertical displacement from the line through the eye corners, in eye-width units: the
+    // corners sit on the skull, while the lids follow the eye up and down (measured from the lid
+    // centre, a whole screen tour moved the reading under 1°) and the lid gap collapses in a
+    // blink. The crop is rolled level, so the corner line is horizontal; the factor maps the
+    // normal visible range approximately onto 0..1.
+    let corners = (p(idx.contour[0])[1] + p(idx.contour[8])[1]) * 0.5;
+    let iris_y = (0.5 + (iris[1] - corners) / width * 3.0).clamp(-0.25, 1.25);
     let open = ((lower - upper).abs() / width).clamp(0.0, 2.0);
     if !iris_x.is_finite() || !iris_y.is_finite() || !open.is_finite() {
         return None;
@@ -357,6 +467,7 @@ fn eye_measure(
             iris: to_frame(iris[0], iris[1]),
             iris_r: rim / 4.0 * crop_px_to_frame_w,
             open,
+            px: width * crop_px_to_frame_w * frame_w,
         },
         iris_x,
         iris_y,
@@ -378,8 +489,9 @@ impl MeshModel {
         })
     }
 
-    /// `look` runs the blendshape model too; "Gaze only" skips it live (its classifier ignores the
-    /// eye-look scores), calibration always runs it so samples suit either mode.
+    /// `look` runs the blendshape model too. No live check needs it (the regions engine reads
+    /// only the mesh's iris and lid points), so live checks skip it; calibration runs it (~1 ms)
+    /// so saved looks keep real eye-look values, and `--diag` prints them.
     pub(crate) fn detect(&self, f: &Frame, face: &Face, look: bool) -> TractResult<Option<Mesh>> {
         let (fw, fh) = (f.width as f32, f.height as f32);
         let (re, le) = (face.landmarks[0], face.landmarks[1]);
@@ -420,8 +532,8 @@ impl MeshModel {
         };
         let crop_px_to_frame_w = side / MESH as f32 / fw;
         let (Some(right), Some(left)) = (
-            eye_measure(&EYES[0], &p, &to_frame, crop_px_to_frame_w),
-            eye_measure(&EYES[1], &p, &to_frame, crop_px_to_frame_w),
+            eye_measure(&EYES[0], &p, &to_frame, crop_px_to_frame_w, fw),
+            eye_measure(&EYES[1], &p, &to_frame, crop_px_to_frame_w, fw),
         ) else {
             return Ok(None);
         };
@@ -451,13 +563,14 @@ impl MeshModel {
             eyes: [right, left],
             head: head_angles(p, roll),
             look,
+            presence: 1.0 / (1.0 + (-presence.min(100.0)).exp()),
         }))
     }
 }
 
 pub(crate) fn feature_sample(face: &Face, mesh: &Mesh) -> FeatureSample {
     let h = mesh.head;
-    // Skipped blendshapes count as neutral; only "Gaze only" skips them, and it weighs them 0.
+    // Skipped blendshapes (every live check) count as neutral; nothing judges by them.
     let look = mesh.look.unwrap_or([0.0; 2]);
     let p = face.pose();
     let [r, l] = &mesh.eyes;
@@ -477,17 +590,12 @@ pub(crate) fn feature_sample(face: &Face, mesh: &Mesh) -> FeatureSample {
             p.center[1],
             look[0],
             look[1],
-            gaze_pitch(h[1], (r.iris_y + l.iris_y) * 0.5),
+            crate::policy::gaze_pitch(h[1], (r.iris_y + l.iris_y) * 0.5, crate::policy::DEFAULT_EYE_GAIN),
         ],
+        eye_px: [r.overlay.px, l.overlay.px],
+        eye_gap: p.gap,
+        ..Default::default()
     }
-}
-
-/// Head pitch plus the eyes' vertical rotation in the head (degrees, positive = down). `iris_y`
-/// is offset from the lid centre in eye widths ×3 (see `eye_measure`); an eye is ~2.5× wider than
-/// its eyeball radius, so the offset maps to an angle via asin.
-fn gaze_pitch(head_pitch: f32, iris_y: f32) -> f32 {
-    let eye = ((iris_y - 0.5) / 3.0 * 2.5).clamp(-1.0, 1.0).asin().to_degrees();
-    head_pitch + eye
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -542,6 +650,9 @@ impl ObjectModel {
     }
 }
 
+/// What a tour stopped by the user (Stop or Esc on its instruction card) reports.
+pub const TOUR_STOPPED: &str = "Stopped before the end; nothing was changed.";
+
 pub enum Cmd {
     Start { camera: u32, interval: f64 },
     Stop,
@@ -549,20 +660,56 @@ pub enum Cmd {
     RunL2,
     /// Live preview for the dashboard: `Some(camera)` on, `None` off.
     Preview(Option<u32>),
-    SetCalibration(Calibration),
-    SetGazeMode(crate::config::GazeMode),
+    /// The calibrated positions (see `Settings::calibrations`).
+    SetCalibration(Vec<Calibration>),
+    /// `Settings::down_is_book`.
+    SetDownIsBook(bool),
     /// Preview overlay carries the whole face mesh (`true`) or only the eyes.
     SetPreviewMesh(bool),
-    Calibrate { camera: u32, target: CalTarget },
+    /// A ball script started with the ball's (see `TourKind`).
+    /// The tour's clock is the ball's, so both run (and hold for instructions) together.
+    Tour { camera: u32, kind: TourKind, clock: std::sync::Arc<crate::ball::TourClock> },
     Quit,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CalTarget {
-    Screen,
-    Book,
-    Away,
+/// What a ball script is for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TourKind {
+    /// `ball::TOUR`: keep its labelled looks as the camera's new positions (`Msg::Calibrated`).
+    Calibrate,
+    /// `ball::TOUR`: score each look against its label; nothing saved (`Msg::Checked`).
+    Check,
+    /// `ball::ANCHOR`: re-centre the screen map for this session (`Msg::Anchored`).
+    Anchor,
+}
+
+impl TourKind {
+    pub fn script(self) -> &'static [crate::ball::Cue] {
+        match self {
+            TourKind::Calibrate | TourKind::Check => crate::ball::TOUR,
+            TourKind::Anchor => crate::ball::ANCHOR,
+        }
+    }
+}
+
+/// What a calibration tour saved: the sitting-up position (with the tour's check score), and the
+/// leaning-back one when its looks were clear enough. `note` says why leaning back is missing,
+/// names the steps whose looks were mostly left out with what to do ("Hard to read: Book (too
+/// dark: add light in front of you)."), and adds the check's advice when it read under 80 %.
+pub struct Toured {
+    pub upright: Calibration,
+    pub lean: Option<Calibration>,
+    pub note: Option<String>,
+}
+
+/// What a re-centring found: where the eyes read the centre ball against where it was
+/// (`measured`, monitor fractions), and the offset now applied to every look (`drift`).
+/// `recalibrate`: they read too far off for a nudge to fix; nothing was changed.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct Anchor {
+    pub measured: [f32; 2],
+    pub drift: [f32; 2],
+    pub recalibrate: bool,
 }
 
 pub enum Msg {
@@ -574,20 +721,431 @@ pub enum Msg {
         l1_ms: f32,
         l2: Option<(Objects, f32)>,
     },
-    CalProgress {
-        target: CalTarget,
-        progress: f32,
-        samples: usize,
-    },
-    Calibrated {
-        target: CalTarget,
-        samples: Vec<FeatureSample>,
+    /// Calibration tour finished.
+    Calibrated(Result<Toured, String>),
+    /// Check tracking finished: one entry per labelled cue of `ball::TOUR`.
+    Checked {
+        steps: Vec<CheckStep>,
         error: Option<String>,
     },
-    /// The camera delivers frames and the face models have analysed one (`true`), or the camera
-    /// or models were released (`false`). Calibration waits for `true` before sampling.
-    Ready(bool),
+    /// Focus-block re-centring finished.
+    Anchored(Result<Anchor, String>),
+    /// The tour's clock starts now (camera open, its preflight passed): the ball starts its
+    /// cues on this, so they and the labels share one clock.
+    TourStarted,
     Error(String),
+}
+
+/// One look during Check tracking: when, what the engine said (as live checks would), and how
+/// clear the frame was.
+#[derive(Clone, Copy, Debug)]
+pub struct CheckLook {
+    pub t: f32,
+    /// `None`: the face was there but the look couldn't be judged (label held).
+    pub gaze: Option<Gaze>,
+    /// Wider eye, camera pixels (0 without a mesh).
+    pub eye_px: f32,
+    pub position: Option<&'static str>,
+    /// Default (nothing wrong seen) without a face.
+    pub quality: Quality,
+    /// Not judged because `quality` was too poor.
+    pub low_quality: bool,
+}
+
+/// How one labelled cue of `ball::TOUR` read.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CheckStep {
+    pub name: &'static str,
+    pub expect: &'static str,
+    pub looks: usize,
+    /// Looks that read as `expect`.
+    pub right: usize,
+    /// Read as Away while `expect` was the screen or book.
+    pub away: usize,
+    /// Read as another of screen and book (Book while on the screen, Screen while reading, either
+    /// while looking away).
+    pub other: usize,
+    /// Looks not judged (blink, eyes too small, a poor frame): the label would have held.
+    pub unsure: usize,
+    /// Of `unsure`, those held because the frame's quality was too poor.
+    pub low_quality: usize,
+    pub absent: usize,
+    /// Median wider-eye width, camera pixels.
+    pub eye_px: f32,
+    /// Calibrated position used most.
+    pub position: Option<&'static str>,
+    /// When most of the step's looks weren't judged (or saw no face): what to do about the
+    /// commonest cause, e.g. "too dark: add light in front of you".
+    pub advice: Option<&'static str>,
+}
+
+fn expect_name(e: crate::ball::Expect) -> &'static str {
+    match e {
+        crate::ball::Expect::Screen => "screen",
+        crate::ball::Expect::Book => "book",
+        crate::ball::Expect::Away => "away",
+    }
+}
+
+pub fn check_report(script: &[crate::ball::Cue], looks: &[CheckLook]) -> Vec<CheckStep> {
+    use crate::ball::Expect;
+    let mut start = 0.0;
+    let mut out = Vec::new();
+    for cue in script {
+        let (from, to) = (start, start + cue.secs);
+        start = to;
+        let Some(expect) = cue.expect else { continue };
+        let here: Vec<&CheckLook> = looks.iter().filter(|l| l.t >= from + crate::ball::settle(cue) && l.t < to).collect();
+        let want = match expect {
+            Expect::Screen => Gaze::Screen,
+            Expect::Book => Gaze::Book,
+            Expect::Away => Gaze::Away,
+        };
+        let count = |f: &dyn Fn(Option<Gaze>) -> bool| here.iter().filter(|l| f(l.gaze)).count();
+        let mut px: Vec<f32> = here.iter().map(|l| l.eye_px).filter(|&p| p > 0.0).collect();
+        px.sort_by(f32::total_cmp);
+        let mut positions: Vec<&'static str> = here.iter().filter_map(|l| l.position).collect();
+        positions.sort_unstable();
+        let position = positions.chunk_by(|a, b| a == b).max_by_key(|run| run.len()).map(|run| run[0]);
+        let mut causes = Reasons::default();
+        let mut unjudged = 0;
+        for l in &here {
+            match l.gaze {
+                Some(Gaze::Absent) => causes.add(Reject::NoFace),
+                None => {
+                    if let Some(i) = l.quality.main {
+                        causes.add(Reject::Quality(i));
+                    }
+                }
+                Some(_) => continue,
+            }
+            unjudged += 1;
+        }
+        out.push(CheckStep {
+            name: cue.name,
+            expect: expect_name(expect),
+            looks: here.len(),
+            right: count(&|g| g == Some(want)),
+            away: count(&|g| g == Some(Gaze::Away) && want != Gaze::Away),
+            other: count(&|g| matches!(g, Some(Gaze::Screen | Gaze::Book)) && g != Some(want)),
+            unsure: count(&|g| g.is_none()),
+            low_quality: here.iter().filter(|l| l.gaze.is_none() && l.low_quality).count(),
+            absent: count(&|g| g == Some(Gaze::Absent)),
+            eye_px: px.get(px.len() / 2).copied().unwrap_or(0.0),
+            position,
+            advice: (unjudged >= HARD_MIN && unjudged * 2 > here.len()).then(|| causes.commonest()).flatten().map(Reject::advice),
+        });
+    }
+    out
+}
+
+/// The labelled cue of `script` at `t` seconds once the eyes have settled on it; `None` between
+/// labelled cues and while they settle.
+pub fn labelled_at(script: &[crate::ball::Cue], t: f32) -> Option<&crate::ball::Cue> {
+    let (i, in_cue) = crate::ball::cue_at(script, t)?;
+    let cue = &script[i];
+    (cue.expect.is_some() && in_cue >= crate::ball::settle(cue)).then_some(cue)
+}
+
+/// Why a calibration look was left out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reject {
+    /// No face, or no mesh on it.
+    NoFace,
+    Blink,
+    /// Eyes too few camera pixels across (`policy::EYE_PX_MIN`).
+    Small,
+    /// `policy::iris_lost`.
+    Iris,
+    /// The gaze still moving: the eyes landing on the ball, or a glance elsewhere.
+    Moving,
+    /// The frame's `Quality::score` under `CAL_QUALITY`, by what cost it most.
+    Quality(Issue),
+}
+
+const REJECTS: usize = 5 + Issue::ALL.len();
+
+impl Reject {
+    fn index(self) -> usize {
+        match self {
+            Reject::NoFace => 0,
+            Reject::Blink => 1,
+            Reject::Small => 2,
+            Reject::Iris => 3,
+            Reject::Moving => 4,
+            Reject::Quality(i) => 5 + i as usize,
+        }
+    }
+
+    fn from_index(i: usize) -> Reject {
+        match i {
+            0 => Reject::NoFace,
+            1 => Reject::Blink,
+            2 => Reject::Small,
+            3 => Reject::Iris,
+            4 => Reject::Moving,
+            _ => Reject::Quality(Issue::ALL[i - 5]),
+        }
+    }
+
+    /// What to do about it.
+    fn advice(self) -> &'static str {
+        match self {
+            Reject::NoFace => "face not found: keep your face and both eyes in the camera picture",
+            Reject::Blink => Issue::Blink.advice(),
+            Reject::Small => Issue::EyesSmall.advice(),
+            Reject::Iris => Issue::IrisLost.advice(),
+            Reject::Moving => "eyes kept moving: hold them on the ball until it moves on",
+            Reject::Quality(i) => i.advice(),
+        }
+    }
+}
+
+/// Left-out looks by reason (`Reject::index`).
+#[derive(Clone, Debug, Default)]
+struct Reasons([usize; REJECTS]);
+
+impl Reasons {
+    fn add(&mut self, r: Reject) {
+        self.0[r.index()] += 1;
+    }
+
+    fn total(&self) -> usize {
+        self.0.iter().sum()
+    }
+
+    fn commonest(&self) -> Option<Reject> {
+        (0..REJECTS).filter(|&i| self.0[i] > 0).max_by_key(|&i| self.0[i]).map(Reject::from_index)
+    }
+}
+
+/// A step with at least this many left-out (or, in Check tracking, unjudged) looks, more than it
+/// kept, gets its own advice.
+const HARD_MIN: usize = 3;
+
+/// Looks the tour could not keep, by reason, overall (the error names the commonest) and per
+/// step (cue name), with how many each step kept.
+#[derive(Default, Debug)]
+struct Skipped {
+    all: Reasons,
+    steps: Vec<(&'static str, usize, Reasons)>,
+}
+
+impl Skipped {
+    fn step(&mut self, name: &'static str) -> &mut (&'static str, usize, Reasons) {
+        let i = match self.steps.iter().position(|s| s.0 == name) {
+            Some(i) => i,
+            None => {
+                self.steps.push((name, 0, Reasons::default()));
+                self.steps.len() - 1
+            }
+        };
+        &mut self.steps[i]
+    }
+
+    fn keep(&mut self, name: &'static str) {
+        self.step(name).1 += 1;
+    }
+
+    fn reject(&mut self, name: &'static str, r: Reject) {
+        self.all.add(r);
+        self.step(name).2.add(r);
+    }
+
+    /// Advice for the commonest reason overall.
+    fn why(&self) -> &'static str {
+        self.all.commonest().unwrap_or(Reject::NoFace).advice()
+    }
+
+    /// The steps that left out most of their looks (`HARD_MIN`), each with advice for its
+    /// commonest reason: "Hard to read: Book (too dark: add light in front of you); …."
+    fn hard_steps(&self) -> Option<String> {
+        let hard: Vec<String> = self
+            .steps
+            .iter()
+            .filter(|(_, kept, r)| r.total() >= HARD_MIN && r.total() > *kept)
+            .filter_map(|(name, _, r)| r.commonest().map(|c| format!("{name} ({})", c.advice())))
+            .collect();
+        (!hard.is_empty()).then(|| format!("Hard to read: {}.", hard.join("; ")))
+    }
+}
+
+/// Gaze angle change between two looks of one cue (150 ms apart) above which the eyes were still
+/// moving, with the default eye gains.
+const MOVING_DEG: f32 = 5.0;
+
+fn rough_gaze(s: &FeatureSample) -> [f32; 2] {
+    crate::gaze_map::gaze_angles(s, crate::policy::DEFAULT_EYE_GAIN, crate::policy::DEFAULT_EYE_GAIN)
+}
+
+/// A calibration look that can't be trusted: `sample_issue`, a lost iris (`policy::iris_lost`),
+/// a frame under `CAL_QUALITY` (dark, washed out, blurry, face partly hidden, jittery, or several
+/// milder problems together), or the gaze still moving since `prev` (the cue's previous look).
+fn calibration_issue(s: &FeatureSample, prev: Option<[f32; 2]>, quality: &Quality) -> Option<Reject> {
+    match sample_issue(s) {
+        Some(Unsure::Blink) => return Some(Reject::Blink),
+        Some(Unsure::EyesSmall) => return Some(Reject::Small),
+        None => {}
+    }
+    if crate::policy::iris_lost(s) {
+        return Some(Reject::Iris);
+    }
+    if quality.score < CAL_QUALITY {
+        return Some(Reject::Quality(quality.main.unwrap_or(Issue::Hidden)));
+    }
+    let now = rough_gaze(s);
+    prev.is_some_and(|p| (p[0] - now[0]).hypot(p[1] - now[1]) > MOVING_DEG).then_some(Reject::Moving)
+}
+
+/// Fewest clear looks the tour must keep sitting up (screen, book, away) and leaning back
+/// (screen, book, away); the engines need 5 per target.
+const TOUR_MIN: [usize; 3] = [20, 8, 8];
+const LEAN_MIN: [usize; 3] = [10, 5, 5];
+/// A learned ball spot counts as covered with this many clear still looks; sitting up must cover
+/// this many of its 9 spots, leaning back of its 5.
+const SPOT_LOOKS: usize = 3;
+const SPOTS_MIN: usize = 7;
+const LEAN_SPOTS_MIN: usize = 4;
+
+/// The learned spots (`FeatureSample::at`) with at least `SPOT_LOOKS` still looks.
+fn covered(looks: &[FeatureSample]) -> Vec<[f32; 2]> {
+    let mut spots: Vec<([f32; 2], usize)> = Vec::new();
+    for at in looks.iter().filter(|s| !s.turn && !s.nod).filter_map(|s| s.at) {
+        match spots.iter_mut().find(|(p, _)| *p == at) {
+            Some((_, n)) => *n += 1,
+            None => spots.push((at, 1)),
+        }
+    }
+    spots.into_iter().filter(|(_, n)| *n >= SPOT_LOOKS).map(|(p, _)| p).collect()
+}
+
+/// The names of `TOUR`'s sitting-up screen spots that `covered` lacks.
+fn missing_spots(have: &[[f32; 2]]) -> Vec<&'static str> {
+    crate::ball::TOUR
+        .iter()
+        .filter(|c| c.act == crate::ball::Act::Look && c.expect == Some(crate::ball::Expect::Screen) && !c.lean && !c.check)
+        .filter(|c| !have.contains(&c.at))
+        .map(|c| c.name)
+        .collect()
+}
+
+/// The positions from the tour's kept looks, `[sitting up, leaning back][screen, book, away]`.
+/// Sitting up must be complete and cover the screen; leaning back is left out, with a note, when
+/// it is short. Both get the one screen map.
+fn tour_positions(kept: [[Vec<FeatureSample>; 3]; 2], skipped: &Skipped) -> Result<Toured, String> {
+    let [[screen, book, away], [lean_screen, lean_book, lean_away]] = kept;
+    let why = skipped.why();
+    let hard = skipped.hard_steps();
+    let hint = hard.as_ref().map_or(String::new(), |h| format!(" {h}"));
+    for (looks, min, target) in [(&screen, TOUR_MIN[0], "the screen"), (&book, TOUR_MIN[1], "your book"), (&away, TOUR_MIN[2], "looking away")] {
+        if looks.len() < min {
+            return Err(format!("Only {} clear looks at {target} ({why}); calibrate again.{hint}", looks.len()));
+        }
+    }
+    let spots = covered(&screen);
+    if spots.len() < SPOTS_MIN {
+        return Err(format!(
+            "Only {} of the 9 screen spots read clearly (missing: {}; {why}); calibrate again.{hint}",
+            spots.len(),
+            missing_spots(&spots).join(", ").to_lowercase()
+        ));
+    }
+    let lean_spots = covered(&lean_screen).len();
+    let lean_ok = lean_screen.len() >= LEAN_MIN[0] && lean_book.len() >= LEAN_MIN[1] && lean_away.len() >= LEAN_MIN[2] && lean_spots >= LEAN_SPOTS_MIN;
+    // A few far looks at one spot would steer the map's distance terms; only a complete leaning-
+    // back half feeds it.
+    let far: &[FeatureSample] = if lean_ok { &lean_screen } else { &[] };
+    let map = crate::gaze_map::fit_tour(&screen, far).ok_or_else(|| format!("The screen looks didn't add up to a map ({why}); calibrate again.{hint}"))?;
+    let lean_note = (!lean_ok).then(|| {
+        format!(
+            "Leaning back wasn't saved: only {} clear looks at the screen ({lean_spots} of 5 spots), {} at your book and {} away ({why}).",
+            lean_screen.len(),
+            lean_book.len(),
+            lean_away.len()
+        )
+    });
+    let note = match (lean_note, hard) {
+        (Some(n), Some(h)) => Some(format!("{n} {h}")),
+        (n, h) => n.or(h),
+    };
+    let lean = lean_ok.then(|| Calibration::from_tour(lean_screen, lean_book, lean_away, true, Some(map.clone())));
+    Ok(Toured { upright: Calibration::from_tour(screen, book, away, false, Some(map)), lean, note })
+}
+
+/// The names of `TOUR`'s check steps, in order.
+fn check_steps() -> Vec<&'static str> {
+    crate::ball::TOUR.iter().filter(|c| c.check && c.expect.is_some()).map(|c| c.name).collect()
+}
+
+/// One look during the tour's check: its cue and what the camera saw.
+struct CheckSample {
+    name: &'static str,
+    expect: crate::ball::Expect,
+    /// The ball's spot for a screen look.
+    at: Option<[f32; 2]>,
+    face: Option<Pose>,
+    sample: Option<FeatureSample>,
+    quality: Quality,
+}
+
+/// Below this the calibration isn't saved; below `CHECK_WARN` it is, with advice.
+const CHECK_FAIL: f32 = 0.5;
+const CHECK_WARN: f32 = 0.8;
+
+/// The check's looks judged against the new positions as live checks would (`policy::judge`,
+/// with each look's quality): each target's share of looks read right, where a look that couldn't
+/// be judged (a blink, eyes too small, a poor frame, no face) counts as not right, since live
+/// checks would hold the last label on it; the worst of `steps` (one without any look scores 0);
+/// how far the map put the check spots from the ball; and the share of looks not judged.
+fn score_check(t: &Toured, looks: &[CheckSample], steps: &[&'static str], down: bool) -> crate::config::CalScore {
+    use crate::ball::Expect;
+    let cals: Vec<Calibration> = std::iter::once(t.upright.clone()).chain(t.lean.clone()).collect();
+    let mut position = None;
+    // Per target and per step: (right, looks).
+    let mut targets = [(0usize, 0usize); 3];
+    let mut per_step: Vec<(&'static str, usize, usize)> = steps.iter().map(|&n| (n, 0, 0)).collect();
+    let mut unsure = 0;
+    let mut errors = Vec::new();
+    for l in looks {
+        if let Some(f) = l.face {
+            position = select_position(&cals, f, position);
+        }
+        let cal = position.and_then(|i| cals.get(i)).unwrap_or(&crate::policy::NO_CALIBRATION);
+        let j = crate::policy::judge(&cals, cal, l.face, l.sample.as_ref(), down, l.quality);
+        let want = match l.expect {
+            Expect::Screen => Gaze::Screen,
+            Expect::Book => Gaze::Book,
+            Expect::Away => Gaze::Away,
+        };
+        unsure += j.gaze.is_none() as usize;
+        let right = (j.gaze.map(|g| g.0) == Some(want)) as usize;
+        let target = &mut targets[l.expect as usize];
+        *target = (target.0 + right, target.1 + 1);
+        match per_step.iter_mut().find(|s| s.0 == l.name) {
+            Some(s) => (s.1, s.2) = (s.1 + right, s.2 + 1),
+            None => per_step.push((l.name, right, 1)),
+        }
+        if let (Some(at), Some(s), Some(map)) = (l.at, &l.sample, &t.upright.map) {
+            if sample_issue(s).is_none() && !l.quality.low() {
+                let [u, v] = map.predict_raw(s);
+                errors.push((u - at[0]).hypot(v - at[1]));
+            }
+        }
+    }
+    let share = |(right, n): (usize, usize)| if n == 0 { 0.0 } else { right as f32 / n as f32 };
+    let (weakest, weakest_score) = per_step
+        .iter()
+        .map(|s| (s.0, share((s.1, s.2))))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map_or((String::new(), 0.0), |(n, s)| (n.to_string(), s));
+    crate::config::CalScore {
+        score: targets.iter().map(|&t| share(t)).sum::<f32>() / 3.0,
+        screen_error: (!errors.is_empty()).then(|| crate::gaze_map::median(errors)),
+        unsure: if looks.is_empty() { 1.0 } else { unsure as f32 / looks.len() as f32 },
+        weakest,
+        weakest_score,
+        engine: "New".to_string(),
+    }
 }
 
 const PERSON_MIN: f32 = 0.4;
@@ -597,15 +1155,125 @@ const PHONE_MIN: f32 = 0.4;
 const FAST_SECS: f64 = 0.7;
 const PREVIEW_SECS: f64 = 1.0 / 12.0;
 const L2_IDLE_DROP: Duration = Duration::from_secs(60);
+/// The longest one frame may take before the camera counts as stalled: then the reader is
+/// dropped (a stuck read can't be reused) and the next check reopens it. Generous because a
+/// cold webcam's first frame takes a while (HP TrueVision: ~0.6 s after opening).
+const CAMERA_FRAME_WAIT: Duration = Duration::from_secs(5);
+const SLOW_CAMERA_ADVICE: &str = "The camera is sending frames too slowly; close other apps using it, then try again.";
+/// What a preflight that ran out of time (`Worker::preflight`) says, by its commonest problem.
+const PREFLIGHT_ADVICE: [&str; 6] = [
+    "The camera didn't see your face with both eyes; sit in front of it and try again.",
+    "Your eyes are too small in the camera picture; sit closer or pick a sharper camera, then try again.",
+    "Your face is too dark for the camera; light it from the front, then try again.",
+    "Your face is washed out; move the light behind the camera or away from the window, then try again.",
+    SLOW_CAMERA_ADVICE,
+    "Your eyes read as closed; open them and look at the screen, then try again.",
+];
+/// `PREFLIGHT_ADVICE` entry for blinks.
+const BLINKS: usize = 5;
+
+/// A preflight's tally of the frames read so far: the run of good frames and each problem's count.
+struct Preflight {
+    need: usize,
+    deadline: Instant,
+    good: usize,
+    why: [usize; 6],
+}
+
+impl Preflight {
+    fn new(need: usize, deadline: Instant) -> Preflight {
+        Preflight { need, deadline, good: 0, why: [0; 6] }
+    }
+
+    /// One frame read at `at`: `Some(Some(i))` problem `i` (resets the run), `Some(None)` a good
+    /// frame, `None` a blink (says nothing about the camera; neither counts nor resets). `Some`
+    /// once the preflight is over: `need` good frames in a row, the user stopped, or `deadline`
+    /// passed, with the advice for the commonest problem.
+    fn judge(&mut self, issue: Option<Option<usize>>, cancelled: bool, at: Instant) -> Option<Result<(), &'static str>> {
+        if cancelled {
+            return Some(Err(TOUR_STOPPED));
+        }
+        match issue {
+            Some(None) => {
+                self.good += 1;
+                if self.good >= self.need {
+                    return Some(Ok(()));
+                }
+            }
+            Some(Some(i)) => {
+                self.why[i] += 1;
+                self.good = 0;
+            }
+            None => self.why[BLINKS] += 1,
+        }
+        (at >= self.deadline).then(|| {
+            let worst = (0..self.why.len()).max_by_key(|&i| self.why[i]).unwrap_or(0);
+            Err(PREFLIGHT_ADVICE[worst])
+        })
+    }
+}
+
 /// A mesh older than this no longer seeds the next crop (the head may have moved a lot); the
 /// 3 s monitor checks always re-detect, the 12 fps preview and calibration track.
 const TRACK_MAX_AGE: Duration = Duration::from_millis(500);
+
+/// The jitter `Signals` measure: the gaze change between frames at most `JITTER_WINDOW` apart,
+/// smoothed (each new change counts half), so steady noise stays high while one saccade fades in
+/// two or three frames. Frames further apart (3 s monitor checks), a blink or no eyes start over.
+#[derive(Default)]
+pub(crate) struct JitterMeter(Option<(Instant, [f32; 2], Option<f32>)>);
+
+const JITTER_WINDOW: Duration = Duration::from_millis(400);
+
+impl JitterMeter {
+    pub(crate) fn update(&mut self, s: Option<&FeatureSample>) -> Option<f32> {
+        let now = Instant::now();
+        let prev = self.0.take();
+        let s = s.filter(|s| s.values.len() == crate::config::GAZE_FEATURES && sample_issue(s).is_none())?;
+        let g = rough_gaze(s);
+        let jitter = match prev {
+            Some((t, p, j)) if now.duration_since(t) <= JITTER_WINDOW => {
+                let step = (g[0] - p[0]).hypot(g[1] - p[1]);
+                Some(j.map_or(step, |j| 0.5 * (j + step)))
+            }
+            _ => None,
+        };
+        self.0 = Some((now, g, jitter));
+        jitter
+    }
+}
+
+/// This frame's `Quality` from what the pipeline already measured: the detection score, the
+/// mesh's presence, brightness and contrast over the face (`face_stats`), the face's size and how
+/// much of it is outside the picture, and the eyes (`policy::assess`).
+pub(crate) fn frame_quality(f: &Frame, face: &Face, mesh: Option<&Mesh>, sample: Option<&FeatureSample>, jitter: Option<f32>) -> Quality {
+    let [luma, contrast] = face_stats(f, face.rect);
+    let [x, y, w, h] = face.rect;
+    let overlap = |a: f32, len: f32| ((a + len).min(1.0) - a.max(0.0)).max(0.0);
+    let inside = overlap(x, w) * overlap(y, h);
+    let signals = Signals {
+        detector: face.score,
+        presence: mesh.map(|m| m.presence),
+        luma,
+        contrast,
+        face_px: (w * f.width as f32).min(h * f.height as f32),
+        outside: if w * h > 0.0 { (1.0 - inside / (w * h)).clamp(0.0, 1.0) } else { 1.0 },
+        jitter,
+    };
+    crate::policy::assess(&signals, sample)
+}
 
 struct Analysis {
     face: Option<Face>,
     mesh: Option<Mesh>,
     gaze: Option<(Gaze, f32)>,
+    /// What decided `gaze` (or why there is none).
+    decision: Option<Decision>,
     feature: Option<FeatureSample>,
+    /// `None` without a face.
+    quality: Option<Quality>,
+    /// The label was withheld for `quality`.
+    low_quality: bool,
     obs: CamObs,
     l1_ms: f32,
     l2: Option<(Objects, f32)>,
@@ -621,15 +1289,34 @@ struct Worker {
     mesh: Option<MeshModel>,
     obj: Option<(ObjectModel, Instant)>,
     last_objects: Option<Objects>,
-    calibration: Calibration,
-    gaze_mode: crate::config::GazeMode,
+    calibrations: Vec<Calibration>,
+    /// Calibrated position the last face was judged against.
+    position: Option<usize>,
+    jitter: JitterMeter,
+    /// The preview picture before the one in the slot: its buffer is reused once the dashboard
+    /// has let go of it.
+    spare: Option<Arc<Vec<u8>>>,
+    down_is_book: bool,
     preview_mesh: bool,
     frame: Frame,
-    /// Face box from the previous frame's mesh: seeds the next crop so YuNet only runs to
+    /// Face box from the previous frame's mesh: seeds the next crop so the face detector only runs to
     /// (re)acquire the face, as in MediaPipe's tracking mode.
     track: Option<(Face, Instant)>,
-    /// Last readiness sent with `Msg::Ready`.
-    ready: bool,
+    /// This session's re-centring of the screen maps (`anchor`), applied to every position, and
+    /// the camera it was measured with: it survives the camera being released and reopened
+    /// (a pause, a break), not a switch to another camera.
+    drift: [f32; 2],
+    drift_camera: Option<u32>,
+}
+
+/// A same-camera close/reopen (pause, BRB) keeps session re-centring. Only selecting a different
+/// camera invalidates it.
+fn drift_for_camera(drift: [f32; 2], anchored_camera: Option<u32>, opened_camera: u32) -> ([f32; 2], Option<u32>) {
+    if anchored_camera.is_some_and(|camera| camera != opened_camera) {
+        ([0.0; 2], None)
+    } else {
+        (drift, anchored_camera)
+    }
 }
 
 impl Worker {
@@ -639,8 +1326,12 @@ impl Worker {
     }
 
     fn ensure(&mut self, index: u32) -> Result<(), String> {
+        let (drift, camera) = drift_for_camera(self.drift, self.drift_camera, index);
+        if drift != self.drift {
+            self.set_drift(drift);
+        }
+        self.drift_camera = camera;
         if self.cam.as_ref().map(|(i, _)| *i) != Some(index) {
-            self.set_ready(false);
             self.cam = None;
             let cam =
                 Camera::open(index).map_err(|e| format!("Camera unavailable: {}", e.message()))?;
@@ -655,15 +1346,28 @@ impl Worker {
         Ok(())
     }
 
-    /// `calibrating` always runs the blendshape model (see `MeshModel::detect`).
+    /// `calibrating` runs the blendshape model too (see `MeshModel::detect`).
     fn capture(&mut self, run_l2: bool, calibrating: bool) -> Result<Analysis, String> {
-        let (_, cam) = self.cam.as_mut().ok_or("camera closed")?;
-        cam.grab(&mut self.frame)
-            .map_err(|e| format!("Camera read failed: {}", e.message()))?;
+        self.capture_before(run_l2, calibrating, Instant::now() + CAMERA_FRAME_WAIT)
+    }
+
+    /// Capture no later than `deadline`. A timed-out async read cannot safely be reused, so close
+    /// its source now; `ensure` opens a fresh reader on the next attempt.
+    fn capture_before(&mut self, run_l2: bool, calibrating: bool, deadline: Instant) -> Result<Analysis, String> {
+        let grabbed = {
+            let (_, cam) = self.cam.as_mut().ok_or("camera closed")?;
+            cam.grab_until(&mut self.frame, Some(deadline))
+                .map_err(|e| format!("Camera read failed: {}", e.message()))?
+        };
+        if !grabbed {
+            self.track = None;
+            self.cam = None;
+            return Err(SLOW_CAMERA_ADVICE.into());
+        }
         let t = Instant::now();
         let face_model = self.face.as_ref().unwrap();
         let mesh_model = self.mesh.as_ref().unwrap();
-        let look = calibrating || self.gaze_mode != crate::config::GazeMode::GazeOnly;
+        let look = calibrating;
         let fresh = self.track.take().filter(|(_, at)| at.elapsed() < TRACK_MAX_AGE).map(|(f, _)| f);
         let mut mesh = match &fresh {
             Some(seed) => mesh_model.detect(&self.frame, seed, look).map_err(|e| e.to_string())?,
@@ -692,15 +1396,25 @@ impl Worker {
             .as_ref()
             .zip(mesh.as_ref())
             .map(|(f, m)| feature_sample(f, m));
-        let gaze = match (face, feature.as_ref()) {
-            (Some(f), Some(s)) => classify_gaze_features(s, &self.calibration, self.gaze_mode)
-                .or_else(|| Some((classify_gaze(f.pose(), &self.calibration), 0.45))),
-            (Some(f), None) => Some((classify_gaze(f.pose(), &self.calibration), 0.35)),
-            (None, _) => Some((Gaze::Absent, 1.0)),
-        };
+        let jitter = self.jitter.update(feature.as_ref());
+        let quality = face.as_ref().map(|f| frame_quality(&self.frame, f, mesh.as_ref(), feature.as_ref(), jitter));
+        if let Some(f) = &face {
+            self.position = select_position(&self.calibrations, f.pose(), self.position);
+        }
+        let cal = self.position.and_then(|i| self.calibrations.get(i)).unwrap_or(&crate::policy::NO_CALIBRATION);
+        let crate::policy::Judged { gaze, decision, uncertain, low_quality } = crate::policy::judge(
+            &self.calibrations,
+            cal,
+            face.map(|f| f.pose()),
+            feature.as_ref(),
+            self.down_is_book,
+            quality.unwrap_or_default(),
+        );
         let mut obs = CamObs {
             face: face.map(|f| f.pose()),
             gaze,
+            uncertain,
+            reference: cal.screen,
             ..Default::default()
         };
         let mut l2 = None;
@@ -724,7 +1438,10 @@ impl Worker {
             face,
             mesh,
             gaze,
+            decision,
             feature,
+            quality,
+            low_quality,
             obs,
             l1_ms,
             l2,
@@ -743,16 +1460,50 @@ impl Worker {
     }
 
     fn preview(&mut self, a: &Analysis) -> Result<(), String> {
-        let (jpeg, width, height) = encode_preview(&self.frame)?;
-        let label = a.gaze.map(|(g, _)| {
-            match g {
+        // The dashboard may still hold the picture before the one in the slot; reuse it if not.
+        let mut rgba = self.spare.take().and_then(|b| Arc::try_unwrap(b).ok()).unwrap_or_default();
+        let (width, height) = downscale_rgba(&self.frame, &mut rgba);
+        let label = match a.gaze {
+            Some((g, _)) => Some(match g {
                 Gaze::Screen => "screen",
                 Gaze::Book => "book",
                 Gaze::Away => "away",
                 Gaze::Absent => "absent",
-            }
-            .to_string()
+            }),
+            None if a.obs.uncertain => Some("checking"),
+            None => None,
+        }
+        .map(str::to_string);
+        let position = self.position.and_then(|i| crate::config::position_names(&self.calibrations).get(i).copied());
+        let why = match &a.decision {
+            Some(d) => Some(format!(
+                "{} · at {:.0}%, {:.0}% of the screen{} · eye gain {:.2}{}{}{}",
+                d.why.text(),
+                d.uv[0] * 100.0,
+                d.uv[1] * 100.0,
+                if self.drift != [0.0; 2] { " (re-centred)" } else { "" },
+                d.gain,
+                if d.fitted { " (fitted)" } else { "" },
+                if d.noise > 1.05 { format!(" · margin ×{:.1} (eyes smaller than calibrated)", d.noise) } else { String::new() },
+                d.blend.map_or(String::new(), |t| format!(" · {:.0}% leaned back", t * 100.0))
+            )),
+            None if a.feature.is_some() => Some("Not calibrated; head pose".to_string()),
+            None => None,
+        }
+        .map(|w| match position {
+            Some(p) if self.calibrations.len() > 1 => format!("{w} · {p}"),
+            _ => w,
         });
+        // A poor frame: say so first, with what was wrong.
+        let why = match a.quality.filter(|_| a.low_quality) {
+            Some(q) => {
+                let issues: Vec<&str> = q.issues.iter().map(Issue::text).collect();
+                let issues = if issues.is_empty() { q.main.map_or("several small problems", Issue::text).to_string() } else { issues.join(", ") };
+                let held = format!("Tracking unclear ({issues}, quality {:.0}%); label held", q.score * 100.0);
+                Some(why.map_or(held.clone(), |w| format!("{held} · {w}")))
+            }
+            None => why,
+        };
         let last = self.last_objects;
         let overlay = Overlay {
             face: a.face.map(|f| f.rect),
@@ -765,118 +1516,304 @@ impl Worker {
             eyes: a.mesh.as_ref().map(Mesh::overlays).unwrap_or_default(),
             head: a.mesh.as_ref().map(Mesh::head),
             gaze: a.mesh.as_ref().map(Mesh::direction),
-            gaze_deg: a.feature.as_ref().map(|s| [crate::policy::gaze_yaw(s.values[0], (s.values[3] + s.values[5]) * 0.5), s.values[14]]),
+            gaze_deg: match (&a.decision, &a.feature) {
+                (Some(d), _) => Some([d.yaw, d.pitch]),
+                (None, Some(s)) => Some([crate::policy::gaze_yaw(s.values[0], (s.values[3] + s.values[5]) * 0.5), s.values[14]]),
+                _ => None,
+            },
             label,
             confidence: a.gaze.map_or(0.0, |g| g.1),
+            why,
+            quality: a.quality,
+            low_quality: a.low_quality,
             person: last.map(|o| o.person),
             phone: last.map(|o| o.phone),
             l1_ms: a.l1_ms,
         };
         self.seq = self.seq.wrapping_add(1);
-        *self
-            .preview
-            .lock()
-            .map_err(|_| "preview slot poisoned".to_string())? = Some(PreviewFrame {
+        let frame = PreviewFrame {
             seq: self.seq,
-            jpeg,
+            rgba: Arc::new(rgba),
             width,
             height,
             overlay,
-        });
+        };
+        let old = self.preview.lock().map_err(|_| "preview slot poisoned".to_string())?.replace(frame);
+        self.spare = old.map(|f| f.rgba);
         (self.wake)();
         Ok(())
     }
 
-    fn calibrate(
-        &mut self,
-        index: u32,
-        target: CalTarget,
-        show_preview: bool,
-    ) -> Result<Vec<FeatureSample>, String> {
-        self.ensure(index)?;
+    /// Before a ball script's clock starts: `need` frames in a row with one face and both eyes,
+    /// eyes wide enough to read, the face neither too dark nor washed out, and frames arriving
+    /// steadily. Gives up after `wait` naming the commonest problem (an empty chair included), or
+    /// as soon as the user stops on the startup card (`clock` cancelled). The camera may have just
+    /// been opened (another camera, a cold start), so the first frames often fail.
+    fn preflight(&mut self, show_preview: bool, need: usize, wait: Duration, clock: &crate::ball::TourClock) -> Result<(), String> {
+        /// Each eye this many pixels across: facing the camera, both should be readable.
+        const EYE_PX: f32 = 16.0;
+        const LUMA: std::ops::RangeInclusive<f32> = 45.0..=225.0;
+        const SLOW: Duration = Duration::from_millis(250);
+        if clock.cancelled() {
+            return Err(TOUR_STOPPED.into());
+        }
+        let mut run = Preflight::new(need, Instant::now() + wait);
+        let mut last = Instant::now();
+        loop {
+            let a = self.capture_before(false, true, run.deadline)?;
+            let interval = last.elapsed();
+            last = Instant::now();
+            if show_preview {
+                self.preview(&a)?;
+            }
+            let issue = match (&a.face, &a.feature) {
+                (Some(f), Some(s)) => {
+                    let luma = face_stats(&self.frame, f.rect)[0];
+                    if sample_issue(s) == Some(Unsure::Blink) {
+                        None
+                    } else if s.eye_px[0].min(s.eye_px[1]) < EYE_PX {
+                        Some(Some(1))
+                    } else if luma < *LUMA.start() {
+                        Some(Some(2))
+                    } else if luma > *LUMA.end() {
+                        Some(Some(3))
+                    } else if run.good > 0 && interval > SLOW {
+                        Some(Some(4))
+                    } else {
+                        Some(None)
+                    }
+                }
+                _ => Some(Some(0)),
+            };
+            if let Some(verdict) = run.judge(issue, clock.cancelled(), Instant::now()) {
+                return verdict.map_err(Into::into);
+            }
+        }
+    }
+
+    fn set_drift(&mut self, drift: [f32; 2]) {
+        self.drift = drift;
+        for map in self.calibrations.iter_mut().filter_map(|c| c.map.as_mut()) {
+            map.drift = drift;
+        }
+    }
+
+    /// A ball script (see `TourKind`), started with the ball's: one look every 150 ms, judged
+    /// exactly as live checks are (positions, quality gate, head-pose fallback).
+    fn tour(&mut self, index: u32, kind: TourKind, show_preview: bool, clock: &crate::ball::TourClock) -> Result<Msg, String> {
         const STEP: Duration = Duration::from_millis(150);
-        // The screen step lasts the whole ball tour (spots plus the head nod).
-        let count = match target {
-            CalTarget::Screen => (crate::ball::SAMPLE_SECS / STEP.as_secs_f32()).round() as usize,
-            _ => 34,
-        };
-        let started = Instant::now();
-        let mut samples = Vec::with_capacity(count);
-        for i in 0..count {
-            let a = self.capture(false, true)?;
-            if let Some(s) = a.feature.clone() {
-                samples.push(s);
+        const FACE_WAIT: Duration = Duration::from_secs(15);
+        /// Clear looks the re-centring needs, and how far off (monitor fractions) its median may
+        /// read before a nudge can't fix it; the nudge moves half way and stops at `MAX_DRIFT`.
+        const ANCHOR_LOOKS: usize = 4;
+        const RECALIBRATE: f32 = 0.25;
+        const MAX_DRIFT: f32 = 0.12;
+        self.ensure(index)?;
+        let anchor = kind == TourKind::Anchor;
+        if anchor && !self.calibrations.iter().any(|c| c.map.is_some()) {
+            return Err("Not calibrated for this camera.".into());
+        }
+        let save = kind == TourKind::Calibrate;
+        if anchor {
+            self.preflight(show_preview, 3, Duration::from_secs(6), clock)?;
+        } else {
+            self.preflight(show_preview, 8, FACE_WAIT, clock)?;
+        }
+        // One clock with the ball: it holds at each new activity while the user reads it. A stop
+        // that lands as the preflight passes still ends the tour before anything is sampled.
+        if !clock.start_at(Instant::now()) {
+            return Err(TOUR_STOPPED.into());
+        }
+        self.send(Msg::TourStarted);
+        let script = kind.script();
+        let total = crate::ball::duration(script);
+        let mut looks = Vec::with_capacity((total / STEP.as_secs_f32()) as usize + 1);
+        let mut kept: [[Vec<FeatureSample>; 3]; 2] = Default::default();
+        let mut checks = Vec::new();
+        let mut offsets = Vec::new();
+        let mut skipped = Skipped::default();
+        // The previous look's cue and rough gaze, for `Reject::Moving`.
+        let mut prev: Option<(&'static str, [f32; 2])> = None;
+        while clock.now() < total {
+            if clock.cancelled() {
+                return Err(TOUR_STOPPED.into());
+            }
+            let step_at = Instant::now();
+            // Calibrating also reads the blendshapes, kept with the samples. A stalled camera
+            // fails after `CAMERA_FRAME_WAIT`, not at the end of the tour.
+            let a = self.capture_before(false, save, Instant::now() + CAMERA_FRAME_WAIT)?;
+            let waiting = clock.waiting();
+            let t = clock.now();
+            match (kind, labelled_at(script, t)) {
+                // While an instruction is up, nothing is learnt or scored.
+                _ if waiting => {}
+                (TourKind::Check, _) => {
+                    let names = crate::config::position_names(&self.calibrations);
+                    looks.push(CheckLook {
+                        t,
+                        gaze: a.gaze.map(|g| g.0),
+                        eye_px: a.feature.as_ref().map_or(0.0, |s| s.eye_px[0].max(s.eye_px[1])),
+                        position: self.position.and_then(|p| names.get(p).copied()),
+                        quality: a.quality.unwrap_or_default(),
+                        low_quality: a.low_quality,
+                    });
+                }
+                (TourKind::Calibrate, Some(cue)) if cue.check => checks.push(CheckSample {
+                    name: cue.name,
+                    expect: cue.expect.unwrap_or(crate::ball::Expect::Screen),
+                    at: (cue.expect == Some(crate::ball::Expect::Screen)).then_some(cue.at),
+                    face: a.face.map(|f| f.pose()),
+                    sample: a.feature.clone(),
+                    quality: a.quality.unwrap_or_default(),
+                }),
+                (_, Some(cue)) => match a.feature.clone() {
+                    None => skipped.reject(cue.name, Reject::NoFace),
+                    Some(mut s) => {
+                        let last = prev.filter(|p| p.0 == cue.name).map(|p| p.1);
+                        prev = Some((cue.name, rough_gaze(&s)));
+                        if let Some(r) = calibration_issue(&s, last, &a.quality.unwrap_or_default()) {
+                            skipped.reject(cue.name, r);
+                        } else if anchor {
+                            let map = self.position.and_then(|p| self.calibrations.get(p)).and_then(|c| c.map.as_ref());
+                            if let Some(map) = map.or_else(|| self.calibrations.iter().find_map(|c| c.map.as_ref())) {
+                                let [u, v] = map.predict_raw(&s);
+                                offsets.push([cue.at[0] - u, cue.at[1] - v]);
+                            }
+                        } else {
+                            skipped.keep(cue.name);
+                            s.turn = cue.act == crate::ball::Act::Turn;
+                            s.nod = cue.act == crate::ball::Act::Nod;
+                            s.at = (cue.expect == Some(crate::ball::Expect::Screen)).then_some(cue.at);
+                            let target = match cue.expect {
+                                Some(crate::ball::Expect::Book) => 1,
+                                Some(crate::ball::Expect::Away) => 2,
+                                _ => 0,
+                            };
+                            kept[cue.lean as usize][target].push(s);
+                        }
+                    }
+                },
+                (_, None) => {}
             }
             if show_preview {
                 self.preview(&a)?;
             }
-            if i % 2 == 0 || i + 1 == count {
-                self.send(Msg::CalProgress {
-                    target,
-                    progress: (i + 1) as f32 / count as f32,
-                    samples: samples.len(),
-                });
-            }
-            if i == 0 {
-                self.set_ready(true);
-            }
-            std::thread::sleep(
-                (started + STEP * (i as u32 + 1)).saturating_duration_since(Instant::now()),
-            );
+            std::thread::sleep((step_at + STEP).saturating_duration_since(Instant::now()));
         }
-        if samples.len() < 10 {
-            Err(format!(
-                "Only {} usable eye samples; keep both eyes visible and retry.",
-                samples.len()
-            ))
-        } else {
-            Ok(samples)
-        }
+        Ok(match kind {
+            TourKind::Check => Msg::Checked { steps: check_report(script, &looks), error: None },
+            TourKind::Calibrate => Msg::Calibrated(self.finish_calibration(kept, &skipped, &checks)),
+            TourKind::Anchor => Msg::Anchored(if offsets.len() < ANCHOR_LOOKS {
+                Err(format!("Couldn't read your eyes on the ball ({}); tracking is left as it was.", skipped.why()))
+            } else {
+                let measured = [0, 1].map(|k| crate::gaze_map::median(offsets.iter().map(|o| o[k]).collect()));
+                let recalibrate = measured[0].hypot(measured[1]) > RECALIBRATE;
+                if !recalibrate {
+                    let d = self.drift;
+                    self.set_drift([0, 1].map(|k| (d[k] + 0.5 * (measured[k] - d[k])).clamp(-MAX_DRIFT, MAX_DRIFT)));
+                    self.drift_camera = Some(index);
+                }
+                Ok(Anchor { measured, drift: self.drift, recalibrate })
+            }),
+        })
     }
 
-    fn store_calibration(&mut self, target: CalTarget, samples: Vec<FeatureSample>) {
-        match target {
-            CalTarget::Screen => self.calibration.screen_samples = samples,
-            CalTarget::Book => self.calibration.book_samples = samples,
-            CalTarget::Away => self.calibration.away_samples = samples,
+    /// The tour's positions, judged on its check: not saved when the check reads under
+    /// `CHECK_FAIL`, saved with advice under `CHECK_WARN`. A saved calibration starts without
+    /// re-centring.
+    fn finish_calibration(&mut self, kept: [[Vec<FeatureSample>; 3]; 2], skipped: &Skipped, checks: &[CheckSample]) -> Result<Toured, String> {
+        let mut t = tour_positions(kept, skipped)?;
+        let score = score_check(&t, checks, &check_steps(), self.down_is_book);
+        let pct = |x: f32| (x * 100.0).round();
+        if score.score < CHECK_FAIL {
+            return Err(format!(
+                "The check after calibrating read only {}% right ({} worst, {}%; {}); calibrate again.{}",
+                pct(score.score),
+                score.weakest.trim_start_matches("Check: "),
+                pct(score.weakest_score),
+                skipped.why(),
+                skipped.hard_steps().map_or(String::new(), |h| format!(" {h}"))
+            ));
         }
+        if score.score < CHECK_WARN {
+            let advice = format!(
+                "The check read {}% right; {} was weakest ({}%). If it misreads, calibrate again following the ball closely.",
+                pct(score.score),
+                score.weakest.trim_start_matches("Check: ").to_lowercase(),
+                pct(score.weakest_score)
+            );
+            t.note = Some(match t.note.take() {
+                Some(n) => format!("{n} {advice}"),
+                None => advice,
+            });
+        }
+        t.upright.score = Some(score);
+        self.set_drift([0.0; 2]);
+        self.drift_camera = None;
+        Ok(t)
     }
 
     fn release_l1(&mut self) {
-        self.set_ready(false);
         self.cam = None;
         self.face = None;
         self.mesh = None;
         self.track = None;
         self.obj = None;
     }
-
-    fn set_ready(&mut self, ready: bool) {
-        if self.ready != ready {
-            self.ready = ready;
-            self.send(Msg::Ready(ready));
-        }
-    }
 }
 
-fn encode_preview(f: &Frame) -> Result<(Vec<u8>, u32, u32), String> {
-    let width = f.width.min(480);
-    let height = (f.height * width / f.width).max(1);
-    let mut rgb = vec![0u8; width * height * 3];
-    for y in 0..height {
-        let sy = (y * f.height / height).min(f.height - 1);
-        for x in 0..width {
-            let sx = (x * f.width / width).min(f.width - 1);
-            let src = &f.bgra[(sy * f.width + sx) * 4..];
-            let dst = &mut rgb[(y * width + x) * 3..];
-            dst[..3].copy_from_slice(&[src[2], src[1], src[0]]);
+/// Mean and spread (standard deviation) of luma (0..255) over the middle of the face box: the
+/// cheeks, nose and eyes, not the hair or background its corners hold. 144 taps.
+fn face_stats(f: &Frame, rect: [f32; 4]) -> [f32; 2] {
+    const GRID: usize = 12;
+    let (mut sum, mut sq) = (0.0, 0.0);
+    for gy in 0..GRID {
+        for gx in 0..GRID {
+            let fx = rect[0] + rect[2] * (0.2 + 0.6 * (gx as f32 + 0.5) / GRID as f32);
+            let fy = rect[1] + rect[3] * (0.2 + 0.6 * (gy as f32 + 0.5) / GRID as f32);
+            let x = ((fx.max(0.0) * f.width as f32) as usize).min(f.width.saturating_sub(1));
+            let y = ((fy.max(0.0) * f.height as f32) as usize).min(f.height.saturating_sub(1));
+            let p = &f.bgra[(y * f.width + x) * 4..][..3];
+            let l = 0.114 * p[0] as f32 + 0.587 * p[1] as f32 + 0.299 * p[2] as f32;
+            sum += l;
+            sq += l * l;
         }
     }
-    let mut jpeg = Vec::new();
-    JpegEncoder::new_with_quality(&mut jpeg, 70)
-        .encode(&rgb, width as u32, height as u32, ExtendedColorType::Rgb8)
-        .map_err(|e| format!("Preview JPEG failed: {e}"))?;
-    Ok((jpeg, width as u32, height as u32))
+    let n = (GRID * GRID) as f32;
+    let mean = sum / n;
+    [mean, (sq / n - mean * mean).max(0.0).sqrt()]
+}
+
+/// The frame as RGBA8 at most `PREVIEW_W` wide (aspect kept), each pixel the mean of the source
+/// pixels it covers, into `out` (reused). Returns the size.
+fn downscale_rgba(f: &Frame, out: &mut Vec<u8>) -> (u32, u32) {
+    let width = f.width.min(PREVIEW_W);
+    let height = if f.width == 0 { 0 } else { (f.height * width / f.width).max(1) };
+    out.clear();
+    out.resize(width * height * 4, 255);
+    let span = |i: usize, n: usize, src: usize| {
+        let a = i * src / n;
+        (a, ((i + 1) * src / n).max(a + 1).min(src))
+    };
+    for y in 0..height {
+        let (y0, y1) = span(y, height, f.height);
+        for x in 0..width {
+            let (x0, x1) = span(x, width, f.width);
+            let mut bgr = [0u32; 3];
+            for sy in y0..y1 {
+                let row = &f.bgra[(sy * f.width + x0) * 4..(sy * f.width + x1) * 4];
+                for p in row.chunks_exact(4) {
+                    bgr[0] += p[0] as u32;
+                    bgr[1] += p[1] as u32;
+                    bgr[2] += p[2] as u32;
+                }
+            }
+            let n = ((y1 - y0) * (x1 - x0)) as u32;
+            let dst = &mut out[(y * width + x) * 4..][..3];
+            dst.copy_from_slice(&[(bgr[2] / n) as u8, (bgr[1] / n) as u8, (bgr[0] / n) as u8]);
+        }
+    }
+    (width as u32, height as u32)
 }
 
 pub fn spawn(rx: Receiver<Cmd>, tx: Sender<Msg>, wake: Box<dyn Fn() + Send>, preview: PreviewSlot) {
@@ -901,8 +1838,11 @@ pub fn spawn(rx: Receiver<Cmd>, tx: Sender<Msg>, wake: Box<dyn Fn() + Send>, pre
                 mesh: None,
                 obj: None,
                 last_objects: None,
-                calibration: Calibration::default(),
-                gaze_mode: Default::default(),
+                calibrations: Vec::new(),
+                position: None,
+                jitter: JitterMeter::default(),
+                spare: None,
+                down_is_book: true,
                 preview_mesh: false,
                 frame: Frame {
                     width: 0,
@@ -910,7 +1850,8 @@ pub fn spawn(rx: Receiver<Cmd>, tx: Sender<Msg>, wake: Box<dyn Fn() + Send>, pre
                     bgra: Vec::new(),
                 },
                 track: None,
-                ready: false,
+                drift: [0.0; 2],
+                drift_camera: None,
             };
             let mut running: Option<(u32, f64)> = None;
             let mut previewing = false;
@@ -968,18 +1909,24 @@ pub fn spawn(rx: Receiver<Cmd>, tx: Sender<Msg>, wake: Box<dyn Fn() + Send>, pre
                             if let Ok(mut slot) = w.preview.lock() {
                                 *slot = None;
                             }
+                            w.spare = None;
                             if running.is_none() {
                                 w.release_l1();
                             }
                         }
                         continue;
                     }
-                    Some(Cmd::SetCalibration(cal)) => {
-                        w.calibration = cal;
+                    Some(Cmd::SetCalibration(cals)) => {
+                        w.calibrations = cals;
+                        // A fresh calibration starts at zero (`finish_calibration`); the same
+                        // positions sent again keep the session's re-centring.
+                        let drift = w.drift;
+                        w.set_drift(drift);
+                        w.position = None;
                         continue;
                     }
-                    Some(Cmd::SetGazeMode(mode)) => {
-                        w.gaze_mode = mode;
+                    Some(Cmd::SetDownIsBook(on)) => {
+                        w.down_is_book = on;
                         continue;
                     }
                     Some(Cmd::SetPreviewMesh(on)) => {
@@ -999,23 +1946,17 @@ pub fn spawn(rx: Receiver<Cmd>, tx: Sender<Msg>, wake: Box<dyn Fn() + Send>, pre
                         next_monitor = Instant::now();
                         continue;
                     }
-                    Some(Cmd::Calibrate { camera, target }) => {
+                    Some(Cmd::Tour { camera, kind, clock }) => {
                         camera_index = camera;
-                        match w.calibrate(camera, target, previewing) {
-                            Ok(samples) => {
-                                w.store_calibration(target, samples.clone());
-                                w.send(Msg::Calibrated {
-                                    target,
-                                    samples,
-                                    error: None,
-                                });
-                            }
-                            Err(error) => w.send(Msg::Calibrated {
-                                target,
-                                samples: Vec::new(),
-                                error: Some(error),
-                            }),
-                        }
+                        let msg = match w.tour(camera, kind, previewing, &clock) {
+                            Ok(msg) => msg,
+                            Err(error) => match kind {
+                                TourKind::Calibrate => Msg::Calibrated(Err(error)),
+                                TourKind::Check => Msg::Checked { steps: Vec::new(), error: Some(error) },
+                                TourKind::Anchor => Msg::Anchored(Err(error)),
+                            },
+                        };
+                        w.send(msg);
                         if running.is_none() && !previewing {
                             w.release_l1();
                         }
@@ -1039,7 +1980,6 @@ pub fn spawn(rx: Receiver<Cmd>, tx: Sender<Msg>, wake: Box<dyn Fn() + Send>, pre
                     .and_then(|_| w.capture(monitor_due && want_l2, false));
                 match res {
                     Ok(a) => {
-                        w.set_ready(true);
                         // While the main window previews, every analysed frame also feeds the
                         // policy: the work is already done, and the timer bar then keeps pace
                         // with the preview.
@@ -1060,7 +2000,6 @@ pub fn spawn(rx: Receiver<Cmd>, tx: Sender<Msg>, wake: Box<dyn Fn() + Send>, pre
                     }
                     Err(e) => {
                         w.cam = None;
-                        w.set_ready(false);
                         w.send(Msg::Error(e));
                         next_monitor = Instant::now() + Duration::from_secs(10);
                         next_preview = Instant::now() + Duration::from_secs(2);
@@ -1096,35 +2035,417 @@ pub fn spawn(rx: Receiver<Cmd>, tx: Sender<Msg>, wake: Box<dyn Fn() + Send>, pre
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::GenericImageView;
+    use crate::gaze_map::sim::User;
+
+    #[test]
+    fn preflight_with_no_face_gives_up_at_its_deadline_and_stops_when_asked() {
+        const NO_FACE: Option<Option<usize>> = Some(Some(0));
+        const GOOD: Option<Option<usize>> = Some(None);
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        // An empty chair: frames keep arriving, none with a face. It waits, then says so.
+        let mut run = Preflight::new(8, at(15_000));
+        for ms in (0..15_000).step_by(100) {
+            assert_eq!(run.judge(NO_FACE, false, at(ms)), None, "still waiting at {ms} ms");
+        }
+        assert_eq!(run.judge(NO_FACE, false, at(15_000)), Some(Err(PREFLIGHT_ADVICE[0])));
+        // Blinks neither pass it nor stop it from giving up.
+        let mut run = Preflight::new(2, at(1_000));
+        assert_eq!(run.judge(None, false, at(0)), None);
+        assert_eq!(run.judge(None, false, at(100)), None);
+        assert_eq!(run.judge(NO_FACE, false, at(1_000)), Some(Err(PREFLIGHT_ADVICE[BLINKS])));
+        // Stop / Esc ends it on the next frame, even a good one.
+        let mut run = Preflight::new(8, at(15_000));
+        assert_eq!(run.judge(NO_FACE, false, at(0)), None);
+        assert_eq!(run.judge(GOOD, true, at(100)), Some(Err(TOUR_STOPPED)));
+        // A face that turns up passes only after `need` good frames in a row.
+        let mut run = Preflight::new(3, at(15_000));
+        assert_eq!(run.judge(GOOD, false, at(0)), None);
+        assert_eq!(run.judge(GOOD, false, at(100)), None);
+        assert_eq!(run.judge(NO_FACE, false, at(200)), None, "a lost face restarts the run");
+        for ms in [300, 400] {
+            assert_eq!(run.judge(GOOD, false, at(ms)), None);
+        }
+        assert_eq!(run.judge(GOOD, false, at(500)), Some(Ok(())));
+    }
+
+    #[test]
+    fn reopening_same_camera_keeps_drift_but_switching_camera_resets_it() {
+        let drift = [0.08, -0.04];
+        assert_eq!(drift_for_camera(drift, Some(2), 2), (drift, Some(2)));
+        assert_eq!(drift_for_camera(drift, Some(2), 7), ([0.0; 2], None));
+    }
+
+    fn pose(s: &FeatureSample) -> Pose {
+        Pose { area: s.values[9], center: [s.values[10], s.values[11]], gap: s.eye_gap, ..Default::default() }
+    }
+
+    fn check_sample(name: &'static str, expect: crate::ball::Expect, s: FeatureSample) -> CheckSample {
+        CheckSample { name, expect, at: s.at, face: Some(pose(&s)), sample: Some(s), quality: Quality::default() }
+    }
+
+    #[test]
+    fn mostly_unsure_check_fails_validation() {
+        use crate::ball::Expect;
+        let toured = tour_positions(simulated_tour(), &Skipped::default()).unwrap();
+        let mut u = User::new(55.0, 12);
+        let shut = |mut s: FeatureSample| {
+            (s.values[7], s.values[8]) = (0.01, 0.01);
+            s
+        };
+        let mut looks = Vec::new();
+        for (name, expect, s) in [("screen", Expect::Screen, u.at([0.5, 0.5], [0.0, 0.0])), ("book", Expect::Book, u.book(0.0)), ("away", Expect::Away, u.away(1.0, 50.0))] {
+            // One clear, correct look cannot rescue nine whose eyes were shut.
+            looks.push(check_sample(name, expect, s.clone()));
+            looks.extend((0..9).map(|_| check_sample(name, expect, shut(s.clone()))));
+        }
+        let score = score_check(&toured, &looks, &["screen", "book", "away"], false);
+        assert!((score.score - 0.1).abs() < 1e-6, "{score:?}");
+        assert!((score.unsure - 0.9).abs() < 1e-6, "{score:?}");
+        assert!(score.score < CHECK_FAIL, "mostly-unreadable checks must not be saved");
+        assert_eq!(score.engine, "New");
+    }
 
     #[test]
     fn embedded_models_load_in_tract() {
+        FaceModel::load().unwrap();
         MeshModel::load().unwrap();
         ObjectModel::load().unwrap();
     }
 
+    fn report_script() -> [crate::ball::Cue; 4] {
+        use crate::ball::{Act, Cue, Expect};
+        let cue = |act, secs, name, expect| Cue { act, at: [0.5, 0.5], secs, say: "", name, expect, lean: false, check: false, gate: false };
+        [
+            cue(Act::Look, 3.0, "Centre", Some(Expect::Screen)),
+            cue(Act::Look, 1.0, "", None),
+            cue(Act::Book, 4.0, "Book", Some(Expect::Book)),
+            cue(Act::Away, 3.0, "Looking away", Some(Expect::Away)),
+        ]
+    }
+
+    fn check_look(t: f32, gaze: Option<Gaze>) -> CheckLook {
+        CheckLook { t, gaze, eye_px: 30.0, position: Some("Near"), quality: Quality::default(), low_quality: false }
+    }
+
     #[test]
-    fn preview_jpeg_is_bounded_and_not_mirrored() {
-        let (width, height) = (640, 360);
-        let mut bgra = vec![0u8; width * height * 4];
-        for y in 0..height {
-            for x in 0..width {
-                let p = &mut bgra[(y * width + x) * 4..];
-                if x < width / 2 {
-                    p[..4].copy_from_slice(&[0, 0, 255, 255]);
-                } else {
-                    p[..4].copy_from_slice(&[255, 0, 0, 255]);
-                }
+    fn check_scores_each_step_after_the_eyes_settle() {
+        let look = check_look;
+        let looks = [
+            // Still gliding there: not scored.
+            look(0.2, Some(Gaze::Away)),
+            look(1.0, Some(Gaze::Screen)),
+            look(2.0, Some(Gaze::Screen)),
+            look(2.9, None),
+            // The unscored cue between.
+            look(3.5, Some(Gaze::Away)),
+            // Turning down to the book.
+            look(5.0, Some(Gaze::Screen)),
+            look(6.0, Some(Gaze::Book)),
+            look(7.5, Some(Gaze::Away)),
+            // Turning away; then one away look and one that stayed on the book.
+            look(8.5, Some(Gaze::Book)),
+            look(9.6, Some(Gaze::Away)),
+            look(10.5, Some(Gaze::Book)),
+        ];
+        let r = check_report(&report_script(), &looks);
+        assert_eq!(r.len(), 3);
+        assert_eq!((r[0].looks, r[0].right, r[0].unsure, r[0].away), (3, 2, 1, 0));
+        assert_eq!((r[1].name, r[1].expect, r[1].looks, r[1].right, r[1].away, r[1].other), ("Book", "book", 2, 1, 1, 0));
+        assert_eq!((r[2].expect, r[2].looks, r[2].right, r[2].away, r[2].other), ("away", 2, 1, 0, 1));
+        assert_eq!((r[0].eye_px, r[0].position), (30.0, Some("Near")));
+        assert!(r.iter().all(|s| s.advice.is_none() && s.low_quality == 0));
+    }
+
+    #[test]
+    fn check_step_mostly_held_for_poor_frames_says_what_to_fix() {
+        let dark = crate::policy::assess(&Signals { luma: 30.0, ..Default::default() }, None);
+        let poor = |t| CheckLook { quality: dark, low_quality: true, ..check_look(t, None) };
+        let looks = [
+            check_look(1.0, Some(Gaze::Screen)),
+            poor(1.3),
+            poor(1.6),
+            poor(1.9),
+            poor(2.2),
+            // The book reads fine but for one poor frame.
+            check_look(5.0, Some(Gaze::Book)),
+            check_look(5.5, Some(Gaze::Book)),
+            check_look(6.0, Some(Gaze::Book)),
+            poor(6.5),
+        ];
+        let r = check_report(&report_script(), &looks);
+        assert_eq!((r[0].looks, r[0].unsure, r[0].low_quality), (5, 4, 4));
+        assert_eq!(r[0].advice, Some("too dark: add light in front of you"));
+        assert_eq!((r[1].low_quality, r[1].advice), (1, None));
+    }
+
+    /// Both halves of a simulated tour, as `tour` keeps them.
+    fn simulated_tour() -> [[Vec<FeatureSample>; 3]; 2] {
+        [User::new(55.0, 1).tour_half(false), User::new(70.0, 2).tour_half(true)]
+    }
+
+    fn skipped(r: Reject, n: usize) -> Skipped {
+        let mut s = Skipped::default();
+        (0..n).for_each(|_| s.all.add(r));
+        s
+    }
+
+    #[test]
+    fn tour_saves_sitting_up_and_leaning_back_with_one_screen_map() {
+        let t = tour_positions(simulated_tour(), &Skipped::default()).unwrap();
+        let lean = t.lean.expect("leaning back saved");
+        assert!(!t.upright.lean && lean.lean && t.note.is_none());
+        assert!(t.upright.map.is_some() && t.upright.map == lean.map);
+        assert_eq!(lean.away_samples.len(), 12, "leaning back keeps its own away looks");
+        assert_eq!(lean.version, crate::config::CAL_VERSION);
+        // Too little leaning back: sitting up alone, saying why.
+        let mut short = simulated_tour();
+        short[1][0].truncate(4);
+        let t = tour_positions(short, &Skipped::default()).unwrap();
+        assert!(t.lean.is_none() && t.note.unwrap().contains("4 clear looks"));
+        // ...and its few far looks don't steer the map either.
+        assert_eq!(t.upright.map, crate::gaze_map::fit_tour(&simulated_tour()[0][0], &[]));
+        // Sitting up must be complete; the reason names the commonest skip.
+        let mut no_book = simulated_tour();
+        no_book[0][1].truncate(3);
+        let e = tour_positions(no_book, &skipped(Reject::Small, 30)).err().unwrap();
+        assert!(e.contains("your book") && e.contains("too small"), "{e}");
+    }
+
+    #[test]
+    fn tour_needs_most_of_the_screen_covered_and_names_what_is_missing() {
+        let mut tour = simulated_tour();
+        // The bottom edge and bottom corners never read clearly.
+        tour[0][0].retain(|s| s.at.is_none_or(|a| a[1] < 0.9));
+        let e = tour_positions(tour, &skipped(Reject::Moving, 9)).err().unwrap();
+        assert!(e.contains("6 of the 9") && e.contains("bottom edge") && e.contains("bottom-right corner") && e.contains("kept moving"), "{e}");
+    }
+
+    #[test]
+    fn calibration_drops_lost_irises_and_moving_eyes() {
+        let mut user = User::new(55.0, 3);
+        let good = Quality::default();
+        let s = user.at([0.5, 0.45], [0.0, 0.0]);
+        assert_eq!(calibration_issue(&s, None, &good), None);
+        assert_eq!(calibration_issue(&s, Some(rough_gaze(&s)), &good), None, "eyes held still");
+        let moved = rough_gaze(&user.at([0.97, 0.45], [0.0, 0.0]));
+        assert_eq!(calibration_issue(&s, Some(moved), &good), Some(Reject::Moving));
+        let mut lost = s.clone();
+        lost.values[3] = 1.25;
+        assert_eq!(calibration_issue(&lost, None, &good), Some(Reject::Iris));
+        // The far eye of a turned head may read anything: it isn't held against the look.
+        let mut turned = lost.clone();
+        turned.eye_px = [8.0, 30.0];
+        assert_eq!(calibration_issue(&turned, None, &good), None);
+        let mut apart = s.clone();
+        apart.values[5] = apart.values[3] + 0.35;
+        assert_eq!(calibration_issue(&apart, None, &good), Some(Reject::Iris));
+    }
+
+    #[test]
+    fn calibration_keeps_no_dark_tiny_jittery_or_hidden_looks() {
+        let mut user = User::new(55.0, 4);
+        let s = user.at([0.5, 0.45], [0.0, 0.0]);
+        let q = |sig: Signals, s: &FeatureSample| crate::policy::assess(&sig, Some(s));
+        let cases = [
+            (Signals { luma: 33.0, ..Default::default() }, Issue::Dark),
+            (Signals { luma: 240.0, ..Default::default() }, Issue::Bright),
+            (Signals { jitter: Some(10.0), ..Default::default() }, Issue::Jitter),
+            (Signals { detector: 0.52, presence: Some(0.6), ..Default::default() }, Issue::Hidden),
+            (Signals { contrast: 5.0, ..Default::default() }, Issue::Blurry),
+        ];
+        for (sig, issue) in cases {
+            assert_eq!(calibration_issue(&s, None, &q(sig, &s)), Some(Reject::Quality(issue)), "{issue:?}");
+        }
+        // Eyes under 12 px are the existing too-small reason.
+        let tiny = FeatureSample { eye_px: [10.0, 9.0], ..s.clone() };
+        assert_eq!(calibration_issue(&tiny, None, &q(Signals::default(), &tiny)), Some(Reject::Small));
+        // One mild problem alone is still a clear look: dim light, smallish eyes.
+        assert_eq!(calibration_issue(&s, None, &q(Signals { luma: 46.0, ..Default::default() }, &s)), None);
+        let smallish = FeatureSample { eye_px: [13.0, 13.0], ..s.clone() };
+        assert_eq!(calibration_issue(&smallish, None, &q(Signals::default(), &smallish)), None);
+        // Together they are not.
+        assert!(calibration_issue(&smallish, None, &q(Signals { luma: 46.0, ..Default::default() }, &smallish)).is_some());
+    }
+
+    /// The tour's keep-or-skip for one look of step `name`.
+    fn gate(skipped: &mut Skipped, kept: &mut Vec<FeatureSample>, name: &'static str, s: FeatureSample, quality: Quality) {
+        match calibration_issue(&s, None, &quality) {
+            Some(r) => skipped.reject(name, r),
+            None => {
+                skipped.keep(name);
+                kept.push(s);
             }
         }
-        let (jpeg, w, h) = encode_preview(&Frame { width, height, bgra }).unwrap();
-        assert_eq!((w, h), (480, 270));
-        let decoded = image::load_from_memory(&jpeg).unwrap();
-        assert_eq!(decoded.dimensions(), (480, 270));
-        let rgb = decoded.to_rgb8();
-        let left = rgb.get_pixel(20, 135).0;
-        let right = rgb.get_pixel(460, 135).0;
-        assert!(left[0] > left[2] && right[2] > right[0]);
+    }
+
+    #[test]
+    fn dark_steps_are_left_out_and_named_with_what_to_do() {
+        let dark = crate::policy::assess(&Signals { luma: 30.0, ..Default::default() }, None);
+        let fine = Quality::default();
+        // Looking left in poor light: most of its looks are left out, the step still has enough.
+        let [[screen, book, away], lean] = simulated_tour();
+        let mut skipped = Skipped::default();
+        let mut kept_away = Vec::new();
+        for (k, s) in away.into_iter().enumerate() {
+            let (name, q) = if k % 2 == 0 { ("Looking left", if k < 8 { dark } else { fine }) } else { ("Looking right", fine) };
+            gate(&mut skipped, &mut kept_away, name, s, q);
+        }
+        assert_eq!(kept_away.len(), 8);
+        let t = tour_positions([[screen.clone(), book.clone(), kept_away], lean.clone()], &skipped).unwrap();
+        let note = t.note.unwrap();
+        assert!(note.contains("Hard to read: Looking left (too dark: add light in front of you)") && !note.contains("Looking right"), "{note}");
+        // The book read in the dark throughout: not saved, and the error says why and where.
+        let mut skipped = Skipped::default();
+        let mut kept_book = Vec::new();
+        for (k, s) in book.into_iter().enumerate() {
+            gate(&mut skipped, &mut kept_book, "Book", s, if k < 10 { dark } else { fine });
+        }
+        let e = tour_positions([[screen, kept_book, simulated_tour()[0][2].clone()], lean], &skipped).err().unwrap();
+        assert!(e.contains("2 clear looks at your book") && e.contains("too dark: add light in front of you") && e.contains("Hard to read: Book"), "{e}");
+    }
+
+    #[test]
+    fn check_scores_unseen_looks_per_target_and_names_the_weakest() {
+        use crate::ball::{Expect, CHECK_DOTS};
+        let t = tour_positions(simulated_tour(), &Skipped::default()).unwrap();
+        let mut user = User::new(58.0, 11);
+        let mut looks = Vec::new();
+        for spot in CHECK_DOTS {
+            for _ in 0..5 {
+                looks.push(check_sample("spot", Expect::Screen, user.at(spot, [0.0, 0.0])));
+            }
+        }
+        for k in 0..6 {
+            looks.push(check_sample("book", Expect::Book, user.book(k as f32)));
+            looks.push(check_sample("away", Expect::Away, user.away(1.0, 48.0 + k as f32)));
+        }
+        let s = score_check(&t, &looks, &["spot", "book", "away"], true);
+        assert!(s.score > 0.95 && s.unsure == 0.0, "{s:?}");
+        assert!(s.screen_error.unwrap() < 0.06, "{s:?}");
+        // Poor frames count as not judged, as they would live.
+        let dark = crate::policy::assess(&Signals { luma: 30.0, ..Default::default() }, None);
+        let poor: Vec<CheckSample> = looks.iter().map(|l| CheckSample { quality: dark, sample: l.sample.clone(), ..*l }).collect();
+        let s = score_check(&t, &poor, &["spot", "book", "away"], true);
+        assert!(s.score == 0.0 && s.unsure == 1.0 && s.screen_error.is_none(), "{s:?}");
+        // The away step spent on the screen instead: that step scores 0 and is the weakest.
+        for l in looks.iter_mut().filter(|l| l.name == "away") {
+            let s = user.at([0.5, 0.5], [0.0, 0.0]);
+            l.face = Some(pose(&s));
+            l.sample = Some(FeatureSample { at: None, ..s });
+        }
+        let s = score_check(&t, &looks, &["spot", "book", "away"], true);
+        assert_eq!((s.weakest.as_str(), s.weakest_score), ("away", 0.0));
+        assert!((s.score - 2.0 / 3.0).abs() < 0.05, "{s:?}");
+        // Eyes shut through the whole check: nothing judged reads as nothing right, and a step
+        // the camera never saw is the weakest.
+        let shut: Vec<CheckSample> = looks
+            .iter()
+            .filter(|l| l.name != "book")
+            .map(|l| {
+                let mut s = l.sample.clone().unwrap();
+                (s.values[7], s.values[8]) = (0.02, 0.02);
+                CheckSample { sample: Some(s), ..*l }
+            })
+            .collect();
+        let s = score_check(&t, &shut, &["spot", "book", "away"], true);
+        assert!(s.score == 0.0 && s.unsure == 1.0 && s.weakest_score == 0.0, "{s:?}");
+    }
+
+    #[test]
+    fn tour_keeps_looks_only_from_settled_labelled_cues() {
+        use crate::ball::{settle, TOUR};
+        // The centre cue: its first moments are the eyes landing.
+        assert!(labelled_at(TOUR, 0.1).is_none());
+        assert_eq!(labelled_at(TOUR, settle(&TOUR[0]) + 0.1).map(|c| c.name), Some("Centre"));
+        // The cue announcing the book is not labelled.
+        let announce: f32 = TOUR.iter().take_while(|c| !(c.expect.is_none() && c.say.contains("book"))).map(|c| c.secs).sum();
+        assert!(labelled_at(TOUR, announce + 1.5).is_none());
+        // Leaning back's looks say so.
+        let lean_at: f32 = TOUR.iter().take_while(|c| !c.lean).map(|c| c.secs).sum::<f32>() + 1.5;
+        assert!(labelled_at(TOUR, lean_at).is_some_and(|c| c.lean));
+    }
+
+    /// Left half red, right half blue, as the camera's BGRA.
+    fn halves(width: usize, height: usize) -> Frame {
+        let mut bgra = vec![0u8; width * height * 4];
+        for (i, p) in bgra.chunks_exact_mut(4).enumerate() {
+            p.copy_from_slice(if i % width < width / 2 { &[0, 0, 255, 255] } else { &[255, 0, 0, 255] });
+        }
+        Frame { width, height, bgra }
+    }
+
+    #[test]
+    fn preview_is_rgba_at_most_640_wide_and_not_mirrored() {
+        let mut buf = Vec::new();
+        for ((w, h), want) in [((1280, 720), (640, 360)), ((1920, 1080), (640, 360)), ((480, 640), (480, 640)), ((1000, 750), (640, 480))] {
+            let size = downscale_rgba(&halves(w, h), &mut buf);
+            assert_eq!(size, want);
+            let (pw, ph) = (size.0 as usize, size.1 as usize);
+            assert_eq!(buf.len(), pw * ph * 4);
+            let px = |x: usize, y: usize| &buf[(y * pw + x) * 4..][..4];
+            assert_eq!((px(2, ph / 2), px(pw - 3, ph / 2)), (&[255, 0, 0, 255][..], &[0, 0, 255, 255][..]), "{w}x{h}");
+        }
+        // The buffer is reused, not reallocated.
+        let cap = buf.capacity();
+        let ptr = buf.as_ptr();
+        downscale_rgba(&halves(1280, 720), &mut buf);
+        assert_eq!((buf.capacity(), buf.as_ptr()), (cap, ptr));
+        // Frames no wider than the preview pass through unchanged.
+        downscale_rgba(&halves(3, 1), &mut buf);
+        assert_eq!(&buf[..], &[255, 0, 0, 255, 0, 0, 255, 255, 0, 0, 255, 255]);
+        // Box filter: each preview pixel is the mean of the camera pixels it covers.
+        let mut f = halves(1280, 2);
+        for y in 0..2 {
+            f.bgra[(y * 1280 + 1) * 4..][..4].copy_from_slice(&[255, 0, 0, 255]);
+        }
+        assert_eq!(downscale_rgba(&f, &mut buf), (640, 1));
+        assert_eq!(&buf[..8], &[127, 0, 127, 255, 255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn frame_quality_reads_the_light_and_a_face_leaving_the_picture() {
+        let frame = |level: fn(usize, usize) -> u8| {
+            let (width, height) = (320, 240);
+            let mut bgra = vec![255u8; width * height * 4];
+            for (i, p) in bgra.chunks_exact_mut(4).enumerate() {
+                let l = level(i % width, i / width);
+                p[..3].copy_from_slice(&[l, l, l]);
+            }
+            Frame { width, height, bgra }
+        };
+        let face = |rect| Face { score: 0.9, rect, landmarks: [[0.0; 2]; 4], aspect: 4.0 / 3.0 };
+        let lit = frame(|x, y| if (x / 4 + y / 4) % 2 == 0 { 90 } else { 170 });
+        let q = frame_quality(&lit, &face([0.3, 0.3, 0.4, 0.4]), None, None, None);
+        assert!(q.issues.is_empty() && q.score > 0.95, "{q:?}");
+        let dark = frame(|x, y| if (x / 4 + y / 4) % 2 == 0 { 15 } else { 35 });
+        let q = frame_quality(&dark, &face([0.3, 0.3, 0.4, 0.4]), None, None, None);
+        assert!(q.low() && q.head < crate::policy::LIVE_QUALITY && q.issues.contains(Issue::Dark), "{q:?}");
+        let flat = frame(|_, _| 128);
+        assert!(frame_quality(&flat, &face([0.3, 0.3, 0.4, 0.4]), None, None, None).issues.contains(Issue::Blurry));
+        // Half the face box past the right edge.
+        let q = frame_quality(&lit, &face([0.8, 0.3, 0.4, 0.4]), None, None, None);
+        assert!(q.issues.contains(Issue::Hidden), "{q:?}");
+    }
+
+    #[test]
+    fn jitter_is_measured_between_close_frames_and_resets_on_a_blink() {
+        let mut u = User { jitter: 0.0, ..User::new(55.0, 5) };
+        let here = u.at([0.5, 0.5], [0.0, 0.0]);
+        let there = u.at([1.0, 0.5], [0.0, 0.0]);
+        let (a, b) = (rough_gaze(&here), rough_gaze(&there));
+        let step = (a[0] - b[0]).hypot(a[1] - b[1]);
+        assert!(step > 5.0, "{step}");
+        let mut m = JitterMeter::default();
+        assert_eq!(m.update(Some(&here)), None, "nothing to compare yet");
+        assert_eq!(m.update(Some(&here)), Some(0.0));
+        let j = m.update(Some(&there)).unwrap();
+        assert!((j - step / 2.0).abs() < 1e-3, "{j} vs {step}");
+        let j2 = m.update(Some(&here)).unwrap();
+        assert!(j2 > j, "back and forth keeps it high: {j2}");
+        let mut blink = here.clone();
+        (blink.values[7], blink.values[8]) = (0.01, 0.01);
+        assert_eq!(m.update(Some(&blink)), None);
+        assert_eq!(m.update(Some(&here)), None, "starts over after a blink");
     }
 }

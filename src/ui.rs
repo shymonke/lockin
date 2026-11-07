@@ -32,30 +32,55 @@ fn soft_color(ctx: &egui::Context, id: Id, target: Color32) -> Color32 {
     Color32::from_rgb(ch(0, target.r()), ch(1, target.g()), ch(2, target.b()))
 }
 
-/// Round Phosphor-icon button with a fading hover wash.
-fn icon_button(ui: &mut Ui, rect: Rect, id: &str, tip: &str, glyph: char, ink: Option<Color32>) -> bool {
-    let r = ui.interact(rect, ui.scope_id().with(id), Sense::click()).on_hover_text(tip);
+/// Draw `text` so its glyphs' visible ink, not its line box, is centred on `center`: icon fonts
+/// sit their glyphs off the line box's middle, which left the pill's icons visibly off-centre.
+pub(crate) fn centered_text(p: &egui::Painter, center: egui::Pos2, text: &str, font: FontId, color: Color32) {
+    let galley = p.layout_no_wrap(text.to_owned(), font, color);
+    let mut ink: Option<Rect> = None;
+    for row in &galley.rows {
+        for g in &row.row.glyphs {
+            if g.uv_rect.is_nothing() {
+                continue;
+            }
+            let r = Rect::from_min_size(row.pos + g.pos.to_vec2() + g.uv_rect.offset, g.uv_rect.size);
+            ink = Some(ink.map_or(r, |i| i.union(r)));
+        }
+    }
+    let mid = ink.map_or(galley.rect.center(), |r| r.center());
+    p.galley(center - mid.to_vec2(), galley, color);
+}
+
+/// A pill button's hit area, hover wash and hint: the hint shows in the bar's status line while
+/// hovered (a tooltip would cover the bar's own text inside its 60 px tall window).
+fn pill_button(ui: &mut Ui, rect: Rect, id: &str, tip: &str, hint: &mut Option<String>) -> (egui::Response, f32) {
+    let r = ui.interact(rect, ui.scope_id().with(id), Sense::click());
+    if r.hovered() {
+        *hint = Some(tip.to_owned());
+    }
     let hover = ui.ctx().animate_bool_with_time(r.id, r.hovered(), 0.15);
-    let p = ui.painter();
     let wash = if r.is_pointer_button_down_on() { theme::HOVER } else { theme::RAISED };
-    p.circle_filled(rect.center(), rect.width() / 2.0, wash.gamma_multiply(hover));
+    ui.painter().circle_filled(rect.center(), rect.width() / 2.0, wash.gamma_multiply(hover));
+    (r, hover)
+}
+
+/// Round Phosphor-icon button with a fading hover wash.
+fn icon_button(ui: &mut Ui, rect: Rect, id: &str, tip: &str, glyph: char, ink: Option<Color32>, hint: &mut Option<String>) -> bool {
+    let (r, hover) = pill_button(ui, rect, id, tip, hint);
     let ink = ink.unwrap_or_else(|| theme::MUTED.lerp_to_gamma(theme::TEXT, hover));
-    p.text(rect.center(), Align2::CENTER_CENTER, glyph, theme::icons(18.0), ink);
+    centered_text(ui.painter(), rect.center(), &glyph.to_string(), theme::icons(19.0), ink);
     r.clicked()
 }
 
 /// Camera toggle drawn with the painter (the Phosphor subset has no camera glyph); slashed when off.
-fn camera_button(ui: &mut Ui, rect: Rect, on: bool, hint: &str) -> bool {
-    let tip = if on { format!("Camera on: click to turn it off{hint}") } else { format!("Camera off: click to turn it on{hint}") };
-    let r = ui.interact(rect, ui.scope_id().with("cam"), Sense::click()).on_hover_text(tip);
-    let hover = ui.ctx().animate_bool_with_time(r.id, r.hovered(), 0.15);
+fn camera_button(ui: &mut Ui, rect: Rect, on: bool, hint_keys: &str, hint: &mut Option<String>) -> bool {
+    let tip = if on { format!("Camera on: click to turn it off{hint_keys}") } else { format!("Camera off: click to turn it on{hint_keys}") };
+    let (r, hover) = pill_button(ui, rect, "cam", &tip, hint);
     let p = ui.painter();
-    let wash = if r.is_pointer_button_down_on() { theme::HOVER } else { theme::RAISED };
-    p.circle_filled(rect.center(), rect.width() / 2.0, wash.gamma_multiply(hover));
     let ink = if on { theme::MUTED.lerp_to_gamma(theme::TEXT, hover) } else { theme::CAUTION };
     let stroke = Stroke::new(1.5, ink);
     let c = rect.center();
-    let body = Rect::from_center_size(c + vec2(0.0, 1.0), vec2(16.0, 11.0));
+    // Body plus the bump on top, centred as one shape (bump 2.5 above a 11 px body).
+    let body = Rect::from_center_size(c + vec2(0.0, 1.25), vec2(16.0, 11.0));
     p.rect_stroke(body, CornerRadius::same(3), stroke, StrokeKind::Middle);
     p.line_segment([pos2(c.x - 3.5, body.top()), pos2(c.x - 2.0, body.top() - 2.5)], stroke);
     p.line_segment([pos2(c.x - 2.0, body.top() - 2.5), pos2(c.x + 2.0, body.top() - 2.5)], stroke);
@@ -68,25 +93,37 @@ fn camera_button(ui: &mut Ui, rect: Rect, on: bool, hint: &str) -> bool {
     r.clicked()
 }
 
-fn text_icon_button(ui: &mut Ui, rect: Rect, id: &str, tip: &str, text: &str, ink: Color32) -> bool {
-    let r = ui.interact(rect, ui.scope_id().with(id), Sense::click()).on_hover_text(tip);
-    let hover = ui.ctx().animate_bool_with_time(r.id, r.hovered(), 0.15);
-    ui.painter().circle_filled(rect.center(), rect.width() / 2.0, theme::RAISED.gamma_multiply(hover));
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, strong(15.0), ink.lerp_to_gamma(theme::TEXT, hover));
+fn text_icon_button(ui: &mut Ui, rect: Rect, id: &str, tip: &str, text: &str, ink: Color32, hint: &mut Option<String>) -> bool {
+    let (r, hover) = pill_button(ui, rect, id, tip, hint);
+    centered_text(ui.painter(), rect.center(), text, strong(15.0), ink.lerp_to_gamma(theme::TEXT, hover));
     r.clicked()
 }
 
 /// Small round button with a painted check mark (the UI fonts have no ✓ glyph).
-fn check_button(ui: &mut Ui, rect: Rect, tip: &str) -> bool {
-    let r = ui.interact(rect, ui.scope_id().with("task-done"), Sense::click()).on_hover_text(tip);
-    let hover = ui.ctx().animate_bool_with_time(r.id, r.hovered(), 0.15);
+fn check_button(ui: &mut Ui, rect: Rect, tip: &str, hint: &mut Option<String>) -> bool {
+    let (r, hover) = pill_button(ui, rect, "task-done", tip, hint);
     let p = ui.painter();
-    p.circle_filled(rect.center(), rect.width() / 2.0, theme::RAISED.gamma_multiply(hover));
     let c = rect.center();
     let ink = Stroke::new(1.8, theme::FOCUS.lerp_to_gamma(theme::TEXT, hover));
     p.line_segment([pos2(c.x - 4.5, c.y + 0.5), pos2(c.x - 1.5, c.y + 3.5)], ink);
     p.line_segment([pos2(c.x - 1.5, c.y + 3.5), pos2(c.x + 4.5, c.y - 3.5)], ink);
     r.clicked()
+}
+
+/// Start an OS window move only for a primary-button drag. A drag with the middle or a side
+/// button (Mouse 4/5) used to start one too, and the move loop waits for a left-button release,
+/// which could leave LockIn's windows (calculator included) unresponsive meanwhile.
+pub(crate) fn primary_drag_started(r: &egui::Response) -> bool {
+    r.drag_started_by(egui::PointerButton::Primary) && r.ctx.input(|i| i.pointer.primary_down())
+}
+
+/// Where a primary press on the timer bar's own background landed this frame. Judged at the
+/// press, not at the pointer's position when the frame runs: a quick press-and-drag can carry the
+/// pointer off the bar before the frame that sees the press, and egui's hover then misses it.
+/// Presses on the bar's buttons and fields (`controls`) are theirs, never a drag.
+pub(crate) fn bar_press(ui: &Ui, bar: Rect, controls: &[Rect]) -> Option<egui::Pos2> {
+    let at = ui.input(|i| if i.pointer.primary_pressed() { i.pointer.press_origin() } else { None })?;
+    (bar.contains(at) && !controls.iter().any(|c| c.contains(at))).then_some(at)
 }
 
 /// Arc from 12 o'clock, clockwise, covering `frac` of the circle.
@@ -107,10 +144,12 @@ pub(crate) fn arc(p: &egui::Painter, c: egui::Pos2, r: f32, frac: f32, stroke: S
 
 impl App {
     /// The task strip deliberately lives outside the timer/button layout so concurrent pill work
-    /// only needs to preserve this one call and its rectangle.
-    fn pill_task_ui(&mut self, ui: &mut Ui, rect: Rect) {
+    /// only needs to preserve this one call and its rectangle. Its buttons and field go into
+    /// `controls` (a press there never drags the bar).
+    fn pill_task_ui(&mut self, ui: &mut Ui, rect: Rect, hint: &mut Option<String>, controls: &mut Vec<Rect>) {
         let ctx = ui.ctx().clone();
         if self.pill_adding {
+            controls.push(rect);
             let toggle = Rect::from_min_size(pos2(rect.right() - 61.0, rect.top()), vec2(58.0, rect.height()));
             let edit_rect = Rect::from_min_max(rect.min, pos2(toggle.left() - 5.0, rect.bottom()));
             let id = ui.scope_id().with("pill-task-add-field");
@@ -156,11 +195,12 @@ impl App {
         }
 
         let plus = Rect::from_center_size(pos2(rect.right() - 10.0, rect.center().y), vec2(20.0, 20.0));
+        controls.push(plus);
         if self.pill_return_hwnd == 0 && ui.rect_contains_pointer(plus) {
             // Capture on hover, before Windows activates the pill for the click.
             self.pill_return_hwnd = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize };
         }
-        if text_icon_button(ui, plus, "task-add", "Quick add task or idea", "+", theme::MUTED) {
+        if text_icon_button(ui, plus, "task-add", "Quick add a task or idea", "+", theme::MUTED, hint) {
             self.pill_adding = true;
             self.pill_add_text.clear();
             self.pill_add_idea = false;
@@ -169,7 +209,8 @@ impl App {
 
         let Some(task) = self.tasks.active().cloned() else { return };
         let check = Rect::from_center_size(pos2(plus.left() - 15.0, rect.center().y), vec2(20.0, 20.0));
-        if check_button(ui, check, "Mark active task done") {
+        controls.push(check);
+        if check_button(ui, check, "Mark the active task done", hint) {
             self.complete_task_now(task.id);
         }
 
@@ -262,39 +303,40 @@ impl App {
     /// Root viewport: the always-on-top timer bar.
     pub fn pill_ui(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
-        if self.cal.ball_pending || self.cal.ball.is_some() {
-            if !self.fold.is_open() {
-                self.fold.reset();
-            }
-            if self.ball_frame(ui) {
-                return;
-            }
+        if (self.cal.ball_pending || self.cal.ball.is_some()) && self.ball_frame(ui) {
+            return;
         }
         let full = ui.max_rect();
         let rect = Rect::from_min_size(full.min, PILL).shrink(2.0);
+        let hwnd = self.root_hwnd;
 
-        // Place top-centre on first run (or after "Move the timer bar back to the top"), then
-        // remember where the user drags it. The window keeps the pill's size and place when folded,
-        // so this also moves the folded ball straight away.
+        // Place top-centre of its monitor's work area on first run (or after "Move the timer bar
+        // back to the top"), then remember where the user drags it.
         let info = ctx.input(|i| i.viewport().clone());
-        match (self.s.overlay_pos, info.monitor_size, info.outer_rect) {
-            (None, Some(m), _) => {
-                let p = pos2((m.x - PILL.x) / 2.0, 12.0);
-                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(p));
-                self.s.overlay_pos = Some([p.x, p.y]);
+        match (self.s.overlay_pos, crate::bounds::window_rect(hwnd), info.outer_rect) {
+            (None, Some(w), _) => {
+                let area = crate::bounds::work_area(w);
+                let top = (12.0 * ctx.pixels_per_point()).round() as i32;
+                crate::bounds::move_window(hwnd, area.l + (area.w() - w.w()) / 2, area.t + top);
+                self.fold.ball = PILL / 2.0;
+                self.s.overlay_pos = info.outer_rect.map(|r| [r.min.x.round(), r.min.y.round()]);
             }
             (Some(saved), _, Some(r)) if (r.min.x - saved[0]).abs() > 1.0 || (r.min.y - saved[1]).abs() > 1.0 => {
                 self.s.overlay_pos = Some([r.min.x.round(), r.min.y.round()]);
             }
             _ => {}
         }
-        let home = self.s.overlay_pos.map(|[x, y]| pos2(x, y)).or(info.outer_rect.map(|r| r.min)).unwrap_or(pos2(0.0, 0.0));
+        let home = info.outer_rect.map(|r| r.min).or(self.s.overlay_pos.map(|[x, y]| pos2(x, y))).unwrap_or(pos2(0.0, 0.0));
+        let ball_at = [self.fold.ball.x.round(), self.fold.ball.y.round()];
+        if self.s.ball_offset != Some(ball_at) && !self.fold.dragging() {
+            self.s.ball_offset = Some(ball_at);
+        }
 
         // A new alert unfolds the pill; when it was folded, the card grows out of the ball.
         if let Some(a) = &self.alert {
             if self.alert_seen != Some(a.opened) {
                 self.alert_seen = Some(a.opened);
-                self.alert_from = (!self.fold.is_open()).then(|| crate::fold::Fold::ball_center(home, PILL));
+                self.alert_from = (!self.fold.is_open()).then(|| self.fold.ball_center(home));
             }
         }
         let (tone, label) = self.status();
@@ -323,28 +365,29 @@ impl App {
         };
         let hold_open = self.alert.is_some() || self.pill_adding;
         let fold_after = self.s.pill_fold.then(|| std::time::Duration::from_secs(self.s.pill_fold_secs.max(1) as u64));
-        if !self.fold.frame(ui, home, PILL, &look, hold_open, fold_after, self.click_through) {
+        if !self.fold.frame(ui, hwnd, PILL, &look, hold_open, fold_after) {
             return;
         }
 
-        let bg = ui.interact(rect, ui.scope_id().with("pill-bg"), Sense::click_and_drag());
-        if bg.drag_started() {
-            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-        }
+        // Primary press on the bar itself (not a button or field): it drags at once, once the
+        // press moves a few pixels; checked at the end, once every control's place is known.
+        let bg = ui.interact(rect, ui.scope_id().with("pill-bg"), Sense::click());
         if bg.secondary_clicked() || bg.double_clicked() {
             self.open_dashboard();
         }
         // Configured opacity at rest; fully opaque while the pointer is over the bar.
-        let hovered = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| rect.contains(p));
+        let hovered = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| rect.contains(p)) || self.fold.dragging();
         let lift = ctx.animate_bool_with_time(Id::unique("pill-hover"), hovered, 0.2);
         let rest = self.s.pill_opacity.clamp(0.3, 1.0);
         ui.multiply_opacity(rest + (1.0 - rest) * lift);
 
         let tone = soft_color(&ctx, Id::unique("pill-tone"), tone);
-        let edge = soft_color(&ctx, Id::unique("pill-edge"), if self.alarm_active() { theme::ALERT.gamma_multiply(0.55) } else { edge_color });
+        let edge = soft_color(&ctx, Id::unique("pill-edge"), if self.alarm_active() { theme::ALERT.gamma_multiply(0.7) } else { edge_color });
         let p = ui.painter().clone();
         p.rect_filled(rect, CornerRadius::same(255), fill);
-        p.rect_stroke(rect, CornerRadius::same(255), Stroke::new(1.0, edge), StrokeKind::Inside);
+        // Dark outer rim for light backgrounds, light inner hairline for dark ones.
+        p.rect_stroke(rect, CornerRadius::same(255), Stroke::new(1.0, theme::RIM), StrokeKind::Inside);
+        p.rect_stroke(rect.shrink(1.0), CornerRadius::same(255), Stroke::new(1.0, edge), StrokeKind::Inside);
 
         // Progress ring with the state dot in the middle.
         let cy = rect.center().y;
@@ -353,6 +396,52 @@ impl App {
         p.circle_stroke(ring, 14.0, Stroke::new(2.5, theme::RAISED));
         arc(&p, ring, 14.0, progress, Stroke::new(2.5, tone));
         p.circle_filled(ring, 4.0, tone);
+
+        // Buttons, right to left, with a hairline divider before them. Drawn first: a hovered
+        // button's hint takes the status line below the clock.
+        let mut hint: Option<String> = None;
+        let size = 32.0;
+        let mut x = rect.right() - 12.0 - size / 2.0;
+        let mut next = || {
+            let r = Rect::from_center_size(pos2(x, cy), vec2(size, size));
+            x -= size + 2.0;
+            r
+        };
+        let (app, calc, cam, brb, play) = (next(), next(), next(), next(), next());
+        let mut controls = vec![app, calc, cam, brb, play];
+        let divider = play.left() - 8.0;
+        p.line_segment([pos2(divider, cy - 13.0), pos2(divider, cy + 13.0)], Stroke::new(1.0, theme::LINE));
+        let keys = self.s.keybinds.clone();
+        let keys_for = |hk| keys.hint(hk);
+        if icon_button(ui, app, "app", &format!("Open LockIn{}", keys_for(Hotkey::Settings)), icon::APP, None, &mut hint) {
+            self.open_dashboard();
+        }
+        if icon_button(ui, calc, "calc", &format!("Calculator{}", keys_for(Hotkey::Calculator)), icon::CALCULATOR, None, &mut hint) {
+            self.calc_open = !self.calc_open;
+            if self.calc_open {
+                self.calc.open();
+                self.calc_min = false;
+            }
+        }
+        if camera_button(ui, cam, self.s.camera_enabled, &keys_for(Hotkey::Camera), &mut hint) {
+            self.toggle_camera();
+        }
+        let back = self.pomo.brb.is_some() || self.alarm_active();
+        let can_step_away = self.pomo.focusing();
+        let (glyph, ink, tip) = if back {
+            (icon::BACK, Some(theme::FOCUS), "I'm back")
+        } else if can_step_away {
+            (icon::COFFEE, None, "Step away without alarms")
+        } else {
+            (icon::COFFEE, Some(theme::MUTED.gamma_multiply(0.45)), "Step away works during a focus block")
+        };
+        if icon_button(ui, brb, "brb", &format!("{tip}{}", keys_for(Hotkey::Brb)), glyph, ink, &mut hint) && (back || can_step_away) {
+            self.brb_or_back();
+        }
+        let (glyph, tip) = if self.pomo.running { (icon::PAUSE, "Pause") } else { (icon::PLAY, "Start") };
+        if icon_button(ui, play, "play", &format!("{tip}{}", keys_for(Hotkey::StartPause)), glyph, Some(theme::TEXT), &mut hint) {
+            self.toggle_timer();
+        }
 
         // Clock and status as one vertically centred block.
         let text_x = rect.left() + 56.0;
@@ -366,61 +455,31 @@ impl App {
             let extra = format!("   +{}m", self.pomo.block_added_secs.div_ceil(60));
             if task_row { side.push_str(&extra) } else { sub.push_str(&extra) }
         }
-        let status = ctx.fonts_mut(|f| f.layout_no_wrap(sub, FontId::proportional(11.5), theme::MUTED));
-        // Font line boxes carry extra leading; tighten the gap so the pair reads as one unit.
         let gap = -5.0;
-        let block = clock.size().y + gap + status.size().y;
+        let status_h = ctx.fonts_mut(|f| f.row_height(&FontId::proportional(11.5)));
+        let block = clock.size().y + gap + status_h;
         let top = cy - block / 2.0;
-        p.galley(pos2(text_x, top), clock.clone(), theme::TEXT);
-        p.galley(pos2(text_x + 1.0, top + clock.size().y + gap), status, theme::MUTED);
-        if !side.is_empty() {
-            let clock_mid = top + clock.size().y / 2.0 + 1.0;
-            p.text(pos2(text_x + clock.size().x + 10.0, clock_mid), Align2::LEFT_CENTER, side, FontId::proportional(11.5), tone);
-        }
-
-        // Buttons, right to left, with a hairline divider before them.
-        let size = 32.0;
-        let mut x = rect.right() - 12.0 - size / 2.0;
-        let mut next = || {
-            let r = Rect::from_center_size(pos2(x, cy), vec2(size, size));
-            x -= size + 2.0;
-            r
-        };
-        let (app, calc, cam, brb, play) = (next(), next(), next(), next(), next());
-        let divider = play.left() - 8.0;
-        p.line_segment([pos2(divider, cy - 13.0), pos2(divider, cy + 13.0)], Stroke::new(1.0, theme::LINE));
-        let task_rect = Rect::from_min_max(pos2(text_x + 1.0, top + clock.size().y + gap), pos2(divider - 7.0, top + clock.size().y + gap + 17.0));
-        self.pill_task_ui(ui, task_rect);
-        let keys = self.s.keybinds.clone();
-        let hint = |hk| keys.hint(hk);
-        if icon_button(ui, app, "app", &format!("Open LockIn{}", hint(Hotkey::Settings)), icon::APP, None) {
-            self.open_dashboard();
-        }
-        if icon_button(ui, calc, "calc", &format!("Calculator{}", hint(Hotkey::Calculator)), icon::CALCULATOR, None) {
-            self.calc_open = !self.calc_open;
-            if self.calc_open {
-                self.calc.open();
-                self.calc_min = false;
-            }
-        }
-        if camera_button(ui, cam, self.s.camera_enabled, &hint(Hotkey::Camera)) {
-            self.toggle_camera();
-        }
-        let back = self.pomo.brb.is_some() || self.alarm_active();
-        let can_step_away = self.pomo.focusing();
-        let (glyph, ink, tip) = if back {
-            (icon::BACK, Some(theme::FOCUS), "I'm back")
-        } else if can_step_away {
-            (icon::COFFEE, None, "Step away without alarms")
+        let (clock_w, clock_h) = (clock.size().x, clock.size().y);
+        p.galley(pos2(text_x, top), clock, theme::TEXT);
+        let sub_pos = pos2(text_x + 1.0, top + block - status_h);
+        let text_right = divider - 7.0;
+        let task_rect = Rect::from_min_max(sub_pos, pos2(text_right, sub_pos.y + 17.0));
+        if let Some(h) = hint.clone().filter(|_| !self.pill_adding) {
+            // A hovered button names itself where the status (or task) line was.
+            let clip = p.with_clip_rect(Rect::from_min_max(sub_pos, pos2(text_right, rect.bottom())));
+            clip.text(sub_pos, Align2::LEFT_TOP, h, FontId::proportional(11.5), theme::TEXT);
         } else {
-            (icon::COFFEE, Some(theme::MUTED.gamma_multiply(0.45)), "Step away works during a focus block")
-        };
-        if icon_button(ui, brb, "brb", &format!("{tip}{}", hint(Hotkey::Brb)), glyph, ink) && (back || can_step_away) {
-            self.brb_or_back();
+            let clip = p.with_clip_rect(Rect::from_min_max(pos2(text_x, rect.top()), pos2(text_right, rect.bottom())));
+            clip.text(sub_pos, Align2::LEFT_TOP, sub, FontId::proportional(11.5), theme::MUTED);
+            self.pill_task_ui(ui, task_rect, &mut hint, &mut controls);
         }
-        let glyph = if self.pomo.running { icon::PAUSE } else { icon::PLAY };
-        if icon_button(ui, play, "play", &format!("Start or pause{}", hint(Hotkey::StartPause)), glyph, Some(theme::TEXT)) {
-            self.toggle_timer();
+        if !side.is_empty() {
+            let clock_mid = top + clock_h / 2.0 + 1.0;
+            let clip = p.with_clip_rect(Rect::from_min_max(pos2(text_x, rect.top()), pos2(text_right, rect.bottom())));
+            clip.text(pos2(text_x + clock_w + 10.0, clock_mid), Align2::LEFT_CENTER, side, FontId::proportional(11.5), tone);
+        }
+        if let (Some(at), true) = (bar_press(ui, rect, &controls), hwnd != 0) {
+            self.fold.press_pill(hwnd, at - full.min.to_vec2(), ctx.pixels_per_point());
         }
         if lift > 0.0 && lift < 1.0 {
             ctx.request_repaint();
@@ -493,7 +552,7 @@ impl App {
         let drop = if emerged { 0.0 } else { (1.0 - ease) * 10.0 };
         let rect = ui.max_rect().shrink(4.0).translate(vec2(0.0, drop));
         let bg = ui.interact(rect, ui.scope_id().with("alert-bg"), Sense::click_and_drag());
-        if bg.drag_started() {
+        if primary_drag_started(&bg) {
             ctx.send_viewport_cmd(ViewportCommand::StartDrag);
         }
         let p = ui.painter().clone();
@@ -662,7 +721,7 @@ impl App {
         let title = Rect::from_min_size(total.min, vec2(w, 36.0));
         p.rect_filled(title, CornerRadius { nw: 4, ne: 4, sw: 0, se: 0 }, TITLE);
         let drag = ui.interact(title, ui.scope_id().with("calc-title"), Sense::click_and_drag());
-        if drag.drag_started() {
+        if primary_drag_started(&drag) {
             ctx.send_viewport_cmd(ViewportCommand::StartDrag);
         }
         p.text(title.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, "Normal Calculator", FontId::proportional(14.0), Color32::WHITE);
@@ -760,5 +819,46 @@ impl App {
         for k in keys {
             let _ = self.calc.press(&k);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One frame of a bar with a background and one button, with `events`: (the background's
+    /// hover, whether the button saw the press, `bar_press`).
+    fn press_frame(ctx: &egui::Context, events: Vec<egui::Event>) -> (bool, bool, Option<egui::Pos2>) {
+        let bar = Rect::from_min_size(pos2(10.0, 10.0), vec2(500.0, 56.0));
+        let button = Rect::from_center_size(pos2(470.0, 38.0), vec2(32.0, 32.0));
+        let raw = egui::RawInput { events, screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))), ..Default::default() };
+        let mut out = (false, false, None);
+        let _ = ctx.run_ui(raw, |ui| {
+            let bg = ui.interact(bar, ui.scope_id().with("bg"), Sense::click());
+            let b = ui.interact(button, ui.scope_id().with("button"), Sense::click());
+            out = (bg.hovered(), b.is_pointer_button_down_on(), bar_press(ui, bar, &[button]));
+        });
+        out
+    }
+
+    fn press(at: egui::Pos2) -> egui::Event {
+        egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }
+    }
+
+    #[test]
+    fn a_quick_press_and_drag_off_the_bar_still_grabs_it_but_a_button_press_never_does() {
+        let ctx = egui::Context::default();
+        press_frame(&ctx, vec![]);
+        // Pressed on the bar, and the pointer already 300 px below it when the frame runs.
+        let on_bar = pos2(150.0, 40.0);
+        let (hovered, _, at) = press_frame(&ctx, vec![egui::Event::PointerMoved(on_bar), press(on_bar), egui::Event::PointerMoved(pos2(150.0, 340.0))]);
+        assert!(!hovered, "the hover check the bar used to rely on misses this press");
+        assert_eq!(at, Some(on_bar));
+        press_frame(&ctx, vec![egui::Event::PointerButton { pos: pos2(150.0, 340.0), button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+        // Pressed on a button: the button's, not a drag.
+        let on_button = pos2(470.0, 38.0);
+        let (_, button_down, at) = press_frame(&ctx, vec![egui::Event::PointerMoved(on_button), press(on_button)]);
+        assert!(button_down);
+        assert_eq!(at, None);
     }
 }

@@ -1,6 +1,6 @@
 #requires -Version 5.0
 <#
-Records the raw footage for the demo video: closes LockIn, runs `lockin --demo` (a scripted ~80 s
+Records the raw footage for the demo video: closes LockIn, runs `lockin --demo` (a scripted ~135 s
 showcase on a throwaway data folder; your settings, stats and tasks are not touched; it covers the
 screen with its own plain backdrop first, so nothing of your desktop is recorded), captures the
 screen with FFmpeg meanwhile, then starts your LockIn again.
@@ -40,7 +40,7 @@ $wasRunning = [bool](Get-Process lockin -ErrorAction SilentlyContinue)
 Get-Process lockin -ErrorAction SilentlyContinue | Stop-Process
 Start-Sleep -Milliseconds 800
 
-Write-Host "Sit in front of your camera and look at the screen. Starting in 5 s; it takes about 90 s. Hands off the mouse."
+Write-Host "Sit in front of your camera and look at the screen. Starting in 5 s; it takes about 2.5 minutes. Hands off the mouse."
 Start-Sleep 5
 
 # The demo puts its backdrop up on its first frame and waits 2.5 s before its first step, so the

@@ -5,12 +5,11 @@
     .venv/Scripts/python scripts/fetch_models.py
 
 - MediaPipe Face Landmarker (Apache-2.0): face_landmarker.task is a zip of TFLite models;
-  the landmark and blendshape models are converted to ONNX with tf2onnx.
+  the face detector (BlazeFace short-range), landmark and blendshape models are converted to
+  ONNX with tf2onnx. This is the Face Landmarker's own pipeline: detector, then mesh.
 - RTMDet-tiny, COCO (Apache-2.0, OpenMMLab): an ONNX export of MMDetection's
   rtmdet_tiny_8xb32-300e_coco. It ends in NMS; the graph is cut at the per-anchor class scores,
   which is all LockIn reads.
-
-YuNet (yunet.onnx) is taken unchanged from OpenCV Zoo and is not rebuilt here.
 """
 
 import hashlib
@@ -69,10 +68,11 @@ def rtmdet_scores(full: bytes, out: pathlib.Path) -> None:
 
 def main() -> None:
     task = zipfile.ZipFile(io.BytesIO(fetch(FACE_LANDMARKER)))
+    tflite_to_onnx(task.read("face_detector.tflite"), MODELS / "face_detector.onnx")
     tflite_to_onnx(task.read("face_landmarks_detector.tflite"), MODELS / "face_landmarks.onnx")
     tflite_to_onnx(task.read("face_blendshapes.tflite"), MODELS / "face_blendshapes.onnx")
     rtmdet_scores(fetch(RTMDET), MODELS / "rtmdet.onnx")
-    for name in ("face_landmarks.onnx", "face_blendshapes.onnx", "rtmdet.onnx"):
+    for name in ("face_detector.onnx", "face_landmarks.onnx", "face_blendshapes.onnx", "rtmdet.onnx"):
         data = (MODELS / name).read_bytes()
         print(f"{name} {len(data)} bytes sha256 {hashlib.sha256(data).hexdigest()}")
 

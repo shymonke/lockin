@@ -36,8 +36,8 @@ windows = { version = "0.62.2", features = [
     "Win32_UI_Shell",
     "Win32_Networking_WinHttp",
 ] }
-webview2-com = "0.39"
-wry = { version = "0.57", default-features = false }
+windows-core = "0.62.2"
+qrcode = { version = "0.14.1", default-features = false }
 
 [profile.release]
 opt-level = 3
@@ -45,6 +45,15 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Everyday builds (`cargo build --profile fast`, tests with `cargo test --profile fast`): as fast at
+# runtime for the models, but no whole-program LTO, whose single 1-codegen-unit link step is what
+# needs ~3 GB. Incremental, so a one-file change recompiles only this crate.
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
 
 # Inference is unusably slow unoptimised; keep debug builds usable.
 [profile.dev.package."*"]

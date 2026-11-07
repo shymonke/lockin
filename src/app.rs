@@ -11,14 +11,13 @@ use crate::policy::{Action, Foreground, Gaze, Kind, Policy};
 use crate::pomodoro::{Event, Phase, Pomodoro};
 use crate::screen;
 use crate::tasks::{self, TaskStore};
-use crate::vision::{self, CalTarget, EyeOverlay, Face, Objects, PreviewSlot};
-use crate::web;
+use crate::vision::{self, EyeOverlay, Face, Objects, PreviewSlot, TourKind};
 use eframe::egui;
-use serde_json::{json, Value};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+mod dashboard;
 pub mod demo;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -54,19 +53,30 @@ pub struct CamView {
     pub cameras: Vec<String>,
 }
 
-/// Guided calibration step in progress (shown in the dashboard).
+/// The calibration tour in progress.
 #[derive(Default)]
 pub struct CalState {
-    pub target: Option<CalTarget>,
-    pub progress: f32,
-    /// Usable frames so far (face and both eyes found).
-    pub samples: usize,
-    pub error: Option<String>,
-    /// Screen step: waiting for the pill to fold into the ball (needs the egui context).
+    /// From the button until the worker's result.
+    pub tour: Option<TourKind>,
+    /// Waiting for the pill to fold into the ball (needs the egui context).
     pub ball_pending: bool,
     pub ball: Option<crate::ball::Ball>,
-    /// Book/away step: started, but its sampling waits until the camera and models are ready.
-    pub waiting: bool,
+}
+
+/// Phone link (see `crate::phone`).
+struct PhoneLink {
+    server: Option<crate::phone::Server>,
+    shared: Arc<crate::phone::Shared>,
+    tx: Sender<crate::phone::Event>,
+    rx: Receiver<crate::phone::Event>,
+    /// Last failure to start (port taken).
+    error: Option<String>,
+    /// This PC's LAN addresses, refreshed now and then while the dashboard shows them.
+    ips: Vec<std::net::Ipv4Addr>,
+    ips_at: Option<Instant>,
+    /// Setup page URL and its QR code, kept until the URL changes.
+    qr: Option<(String, crate::phone::QrModules)>,
+    wake: egui::Context,
 }
 
 pub struct App {
@@ -88,6 +98,10 @@ pub struct App {
     last_stats_save: Instant,
     earned_seen: f64,
     block_clean: bool,
+    /// This focus block's re-centring has been started (or skipped): once per block.
+    block_anchored: bool,
+    /// Last re-centring result, for the dashboard.
+    anchor: Option<Result<vision::Anchor, String>>,
     cam_running: Option<(u32, f64)>,
     screen_running: bool,
     policy_live: bool,
@@ -100,22 +114,24 @@ pub struct App {
     pub calc_min: bool,
     pub calc_spawn: Option<[f32; 2]>,
     pub cal: CalState,
-    /// Calibration steps finished (result or error) since start: the dashboard compares it with
-    /// the value it saw when it started a step, since the window is hidden while the screen step's
-    /// ball runs and never sees that step's progress.
+    /// Calibration tours finished (saved or failed) since start, and the last one's outcome: the
+    /// positions saved and a note, or the error. The dashboard shows a new outcome when the count
+    /// moves (its window is hidden while the ball runs).
     cal_done: u64,
-    /// The vision worker has its camera streaming and models loaded (`vision::Msg::Ready`).
-    vision_ready: bool,
+    /// Last calibration: the positions saved, a note, and its check score; or why it stopped.
+    cal_result: Option<Result<(Vec<&'static str>, Option<String>, Option<crate::config::CalScore>), String>>,
+    /// Last Check tracking result and how many have finished (the dashboard shows a new one).
+    check: Option<(Vec<vision::CheckStep>, Option<String>)>,
+    check_done: u64,
     pub click_through: bool,
     pub pill_adding: bool,
     pub pill_add_idea: bool,
     pub pill_add_text: String,
     pub pill_return_hwnd: isize,
-    dash: web::Dashboard,
-    dash_shared: Arc<web::Shared>,
-    dash_rx: Receiver<Value>,
-    dash_was_open: bool,
-    last_publish: Instant,
+    dash: dashboard::Dash,
+    phone: PhoneLink,
+    /// Latest camera frame and its overlay, for the main window's preview.
+    preview: PreviewSlot,
     first_tick: bool,
     preview_cam: Option<u32>,
     seed: u64,
@@ -129,6 +145,8 @@ pub struct App {
     startup_error: Option<String>,
     /// `lockin --demo`: the scripted showcase in progress.
     pub demo: Option<demo::Demo>,
+    /// The timer bar's window (0 until its first frame).
+    pub root_hwnd: isize,
 }
 
 impl App {
@@ -141,9 +159,8 @@ impl App {
         let (vmsg_tx, vmsg_rx) = channel();
         let preview: PreviewSlot = Arc::new(Mutex::new(None));
         vision::spawn(vrx, vmsg_tx, Box::new(wake.clone()), preview.clone());
-        let _ = vtx.send(vision::Cmd::SetCalibration(s.calibration.clone()));
-        let _ = vtx.send(vision::Cmd::SetGazeMode(s.gaze_mode));
         let _ = vtx.send(vision::Cmd::SetPreviewMesh(s.preview_mesh));
+        let _ = vtx.send(vision::Cmd::SetDownIsBook(s.down_is_book));
         let (stx, srx) = channel();
         let (smsg_tx, smsg_rx) = channel();
         screen::spawn(srx, smsg_tx, Box::new(wake.clone()));
@@ -151,28 +168,14 @@ impl App {
         audio::spawn(arx);
         let (ktx, krx) = channel();
         hotkeys::spawn(ktx.clone(), Box::new(wake.clone()), &s.keybinds);
-        crate::tray::spawn(ktx, Box::new(wake.clone()));
+        crate::tray::spawn(ktx, Box::new(wake));
         // Re-point the startup entry at this exe, so sign-in starts the build that ran last.
         let startup_error = if s.launch_at_startup { crate::autostart::apply(true).err() } else { None };
-        let (dtx, dash_rx) = channel();
-        let dash_shared = Arc::new(web::Shared {
-            state: Mutex::new("{}".into()),
-            preview: Box::new(move |with_jpeg| {
-                let slot = preview.lock().unwrap();
-                match slot.as_ref() {
-                    Some(f) => (
-                        json!({ "seq": f.seq, "w": f.width, "h": f.height, "overlay": f.overlay }).to_string(),
-                        with_jpeg.then(|| f.jpeg.clone()),
-                    ),
-                    None => (json!({ "seq": null }).to_string(), None),
-                }
-            }),
-            actions: Mutex::new(dtx),
-            wake: Box::new(wake),
-        });
+        let (ptx, prx) = channel();
 
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(7);
         let click_through = s.overlay_click_through;
+        let s_ball_offset = s.ball_offset;
         let mut app = App {
             pomo: Pomodoro::new(&s),
             saved_s: s.clone(),
@@ -192,6 +195,8 @@ impl App {
             last_stats_save: Instant::now(),
             earned_seen: 0.0,
             block_clean: true,
+            block_anchored: false,
+            anchor: None,
             cam_running: None,
             screen_running: false,
             policy_live: false,
@@ -209,28 +214,55 @@ impl App {
             calc_spawn: None,
             cal: CalState::default(),
             cal_done: 0,
-            vision_ready: false,
+            cal_result: None,
+            check: None,
+            check_done: 0,
             click_through,
             pill_adding: false,
             pill_add_idea: false,
             pill_add_text: String::new(),
             pill_return_hwnd: 0,
-            dash: web::Dashboard::default(),
-            dash_shared,
-            dash_rx,
-            dash_was_open: false,
-            last_publish: Instant::now(),
+            dash: Default::default(),
+            phone: PhoneLink {
+                server: None,
+                shared: Arc::new(crate::phone::Shared::default()),
+                tx: ptx,
+                rx: prx,
+                error: None,
+                ips: Vec::new(),
+                ips_at: None,
+                qr: None,
+                wake: cc.egui_ctx.clone(),
+            },
+            preview,
             first_tick: true,
             preview_cam: None,
             seed,
-            fold: Default::default(),
+            fold: {
+                let mut f = crate::fold::Fold::default();
+                // The ball's last place within the bar, if it still lies inside it.
+                if let Some([x, y]) = s_ball_offset {
+                    if (0.0..=crate::ui::PILL.x).contains(&x) && (0.0..=crate::ui::PILL.y).contains(&y) {
+                        f.ball = egui::vec2(x, y);
+                    }
+                }
+                f
+            },
             alert_from: None,
             alert_seen: None,
             startup_error,
             demo: None,
+            root_hwnd: 0,
         };
+        // Settings changed here (camera re-found by name, old calibrations claimed) save as usual.
+        app.s.adopt_cameras(&app.cam.cameras);
+        app.send_calibrations();
+        app.sync_phone_link();
         if let Some(note) = app.tasks.load_note.take() {
             app.info(copy::Line { title: "Your task list couldn't be loaded".into(), body: note }, 30.0);
+        }
+        if let Some(note) = crate::config::take_load_note() {
+            app.info(copy::Line { title: "Some saved settings couldn't be read".into(), body: note }, 30.0);
         }
         app
     }
@@ -338,19 +370,70 @@ impl App {
         }
     }
 
-    pub fn calibrate(&mut self, target: CalTarget) {
-        if self.cal.ball.is_some() {
+    /// Run a ball script (see `TourKind`): the pill folds into the ball first, and sampling
+    /// starts once the ball reaches its first spot and the camera and models are ready. `false`
+    /// while another one is running (nothing is started).
+    pub fn start_tour(&mut self, kind: TourKind) -> bool {
+        if self.cal.tour.is_some() || self.cal.ball.is_some() {
+            return false;
+        }
+        self.cal = CalState { tour: Some(kind), ball_pending: true, ball: None };
+        true
+    }
+
+    /// A calibration tour's positions replace the camera in use's: sitting up, and leaning back
+    /// when it was captured.
+    fn save_tour(&mut self, t: vision::Toured) -> (Vec<&'static str>, Option<String>, Option<crate::config::CalScore>) {
+        let score = t.upright.score.clone();
+        let camera = self.camera_name();
+        self.s.calibrations.retain(|c| c.camera != camera);
+        for mut cal in std::iter::once(t.upright).chain(t.lean) {
+            cal.camera.clone_from(&camera);
+            self.s.calibrations.push(cal);
+        }
+        self.send_calibrations();
+        (crate::config::position_names(&self.s.camera_calibrations(&camera)), t.note, score)
+    }
+
+    /// The tour ended (result or error), or never got going: the ball flies home, or isn't made.
+    fn end_tour(&mut self) {
+        if let Some(b) = self.cal.ball.as_mut() {
+            b.sampling_done();
+        }
+        self.cal.tour = None;
+        self.cal.ball_pending = false;
+    }
+
+    /// Name of the camera in use (empty with no camera).
+    fn camera_name(&self) -> String {
+        self.s.camera_in_use(&self.cam.cameras).to_string()
+    }
+
+    /// The vision worker judges against the camera in use's positions only.
+    fn send_calibrations(&self) {
+        let _ = self.vision.send(vision::Cmd::SetCalibration(self.s.camera_calibrations(&self.camera_name())));
+    }
+
+    /// Start, stop or move the phone link to match the settings; its key is made on first use.
+    fn sync_phone_link(&mut self) {
+        if self.s.phone_link && self.s.phone_link_key.is_empty() {
+            self.s.phone_link_key = crate::phone::new_key();
+        }
+        if let Ok(mut key) = self.phone.shared.key.lock() {
+            key.clone_from(&self.s.phone_link_key);
+        }
+        let want = self.s.phone_link.then_some(self.s.phone_link_port);
+        if self.phone.server.as_ref().map(|s| s.port) == want {
             return;
         }
-        self.cal = CalState { target: Some(target), ..Default::default() };
-        if target == CalTarget::Screen {
-            // The pill folds into the ball first; sampling starts once the ball reaches the first
-            // spot and the camera and models are ready.
-            self.cal.ball_pending = true;
-        } else {
-            // A step starting with the camera off would otherwise sample while it opens; the
-            // calibration keeps the preview (and so the camera) running, see `tick`.
-            self.cal.waiting = true;
+        self.phone.server = None;
+        self.phone.error = None;
+        if let Some(port) = want {
+            let ctx = self.phone.wake.clone();
+            match crate::phone::Server::start(port, self.phone.shared.clone(), self.phone.tx.clone(), Arc::new(move || ctx.request_repaint())) {
+                Ok(server) => self.phone.server = Some(server),
+                Err(e) => self.phone.error = Some(e),
+            }
         }
     }
 
@@ -358,21 +441,37 @@ impl App {
     /// handed the window back.
     pub fn ball_frame(&mut self, ui: &mut egui::Ui) -> bool {
         let ctx = ui.ctx().clone();
-        if std::mem::take(&mut self.cal.ball_pending) {
+        if std::mem::take(&mut self.cal.ball_pending) && self.cal.tour.is_some() {
             let info = ctx.input(|i| i.viewport().clone());
-            // The saved spot, not the window's: the pill may have been the folded ball a moment ago.
-            let home = self.s.overlay_pos.map(|[x, y]| egui::pos2(x, y)).or(info.outer_rect.map(|r| r.min)).unwrap_or(egui::Pos2::ZERO);
-            let monitor = info.monitor_size.unwrap_or(egui::vec2(1920.0, 1080.0));
-            self.cal.ball = Some(crate::ball::Ball::new(home, monitor));
+            let home = info.outer_rect.map(|r| r.min).or(self.s.overlay_pos.map(|[x, y]| egui::pos2(x, y))).unwrap_or(egui::Pos2::ZERO);
+            // The whole monitor the bar is on, in points from its real origin (it may sit left of
+            // or above the primary one).
+            let ppp = ctx.pixels_per_point();
+            let monitor = crate::bounds::window_rect(self.root_hwnd)
+                .map(|w| crate::bounds::monitor_of(w).1)
+                .map(|m| egui::Rect::from_min_max(egui::pos2(m.l as f32 / ppp, m.t as f32 / ppp), egui::pos2(m.r as f32 / ppp, m.b as f32 / ppp)))
+                .unwrap_or_else(|| egui::Rect::from_min_size(egui::Pos2::ZERO, info.monitor_size.unwrap_or(egui::vec2(1920.0, 1080.0))));
+            let script = self.cal.tour.map_or(crate::ball::TOUR, TourKind::script);
+            // The fold carries on from wherever the timer bar is (open, folding, or the ball,
+            // possibly off-centre near an edge), in its own colours.
+            let (fill, edge) = crate::theme::pill_colors(self.s.pill_theme);
+            let ball = crate::ball::Ball::new(script, home, monitor, self.fold.ball, self.fold.progress(), fill, edge);
+            self.fold.reset();
+            self.fold.release_shape(self.root_hwnd);
+            self.cal.ball = Some(ball);
             ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(true));
             self.dash.set_hidden(true);
             let _ = self.audio.send(audio::Cmd::Note { freq: 0.0, volume: 0.0 });
         }
         let Some(ball) = self.cal.ball.as_mut() else { return false };
-        for step in ball.frame(ui, crate::ui::PILL, self.vision_ready) {
+        let hwnd = self.root_hwnd;
+        let clock = ball.clock();
+        for step in ball.frame(ui, crate::ui::PILL, hwnd) {
             match step {
                 crate::ball::Step::StartSampling => {
-                    let _ = self.vision.send(vision::Cmd::Calibrate { camera: self.s.camera_index, target: CalTarget::Screen });
+                    if let Some(kind) = self.cal.tour {
+                        let _ = self.vision.send(vision::Cmd::Tour { camera: self.s.camera_index, kind, clock: clock.clone() });
+                    }
                 }
                 crate::ball::Step::Note(freq) => {
                     let _ = self.audio.send(audio::Cmd::Note { freq, volume: self.s.volume });
@@ -386,10 +485,6 @@ impl App {
             }
         }
         true
-    }
-
-    pub fn open_dashboard(&mut self) {
-        self.dash.open(self.dash_shared.clone());
     }
 
     /// The foreground is a blocked site while monitoring runs (the ball turns red).
@@ -410,230 +505,41 @@ impl App {
     fn set_click_through(&mut self, on: bool, ctx: &egui::Context) {
         self.click_through = on;
         self.s.overlay_click_through = on;
-        // Folded (or touring as the calibration ball), the window stays click-through; the setting
-        // applies when the pill is back.
-        let keep = !self.fold.is_open() || self.cal.ball.is_some();
+        // While the calibration ball tours the window stays click-through; the setting applies
+        // when the pill is back. Folded, the window's hit shape is only the ball (see `fold`).
+        let keep = self.cal.ball.is_some();
         ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::MousePassthrough(on || keep));
     }
 
-    /// Merge a partial settings object from the dashboard; invalid values are ignored.
-    fn apply_patch(&mut self, patch: &Value, ctx: &egui::Context) {
-        let Value::Object(patch) = patch else { return };
-        let Ok(mut cur) = serde_json::to_value(&self.s) else { return };
-        for (k, v) in patch {
-            cur[k] = v.clone();
+    /// Apply what follows from settings the main window changed (`old` is how they were).
+    fn settings_changed(&mut self, old: &Reacts, ctx: &egui::Context) {
+        let new = Reacts::of(&self.s);
+        if new.preview_mesh != old.preview_mesh {
+            let _ = self.vision.send(vision::Cmd::SetPreviewMesh(self.s.preview_mesh));
         }
-        if let Ok(new) = serde_json::from_value::<Settings>(cur) {
-            let click = new.overlay_click_through;
-            let cam_changed = new.camera_index != self.s.camera_index;
-            let keys_changed = new.keybinds != self.s.keybinds;
-            let startup_changed = new.launch_at_startup != self.s.launch_at_startup;
-            if new.gaze_mode != self.s.gaze_mode {
-                let _ = self.vision.send(vision::Cmd::SetGazeMode(new.gaze_mode));
-            }
-            if new.preview_mesh != self.s.preview_mesh {
-                let _ = self.vision.send(vision::Cmd::SetPreviewMesh(new.preview_mesh));
-            }
-            self.s = new;
+        if new.down_is_book != old.down_is_book {
+            let _ = self.vision.send(vision::Cmd::SetDownIsBook(self.s.down_is_book));
+        }
+        if new.durations != old.durations {
             self.pomo.apply_durations(&self.s);
-            if click != self.click_through {
-                self.set_click_through(click, ctx);
-            }
-            if cam_changed {
-                self.cam.error = None;
-            }
-            if keys_changed {
-                hotkeys::set(&self.s.keybinds);
-            }
-            if startup_changed {
-                self.startup_error = crate::autostart::apply(self.s.launch_at_startup).err();
-            }
         }
-    }
-
-    fn dash_action(&mut self, v: Value, ctx: &egui::Context) {
-        match v["cmd"].as_str().unwrap_or_default() {
-            "toggle" => self.toggle_timer(),
-            "brb" => self.brb_or_back(),
-            "skip" => self.skip_phase(),
-            "reset" => self.reset_timer(),
-            "settings" => self.apply_patch(&v["patch"], ctx),
-            "task-add" => {
-                self.tasks.add_task(v["title"].as_str().unwrap_or_default(), v["estimate"].as_u64().unwrap_or(1) as u32, tasks::now_secs());
-                self.tasks.save();
-            }
-            "task-rename" => {
-                if let Some(id) = v["id"].as_u64() { self.tasks.rename_task(id, v["title"].as_str().unwrap_or_default()); self.tasks.save(); }
-            }
-            "task-delete" => {
-                if let Some(id) = v["id"].as_u64() { self.tasks.delete_task(id); self.tasks.save(); }
-            }
-            "task-move" => {
-                if let Some(id) = v["id"].as_u64() { self.tasks.move_task(id, v["delta"].as_i64().unwrap_or(0) as i32); self.tasks.save(); }
-            }
-            "task-estimate" => {
-                if let Some(id) = v["id"].as_u64() { self.tasks.set_estimate(id, v["estimate"].as_u64().unwrap_or(1) as u32); self.tasks.save(); }
-            }
-            "task-active" => {
-                if let Some(id) = v["id"].as_u64() { self.tasks.set_active(id); self.tasks.save(); }
-            }
-            "task-complete" => {
-                if let Some(id) = v["id"].as_u64() { self.complete_task_now(id); }
-            }
-            "idea-add" => {
-                self.tasks.add_idea(v["title"].as_str().unwrap_or_default(), tasks::now_secs()); self.tasks.save();
-            }
-            "idea-toggle" => {
-                if let Some(id) = v["id"].as_u64() { self.tasks.toggle_idea(id); self.tasks.save(); }
-            }
-            "idea-delete" => {
-                if let Some(id) = v["id"].as_u64() { self.tasks.delete_idea(id); self.tasks.save(); }
-            }
-            "calibrate" => {
-                if let Some(t) = cal_target(v["target"].as_str().unwrap_or_default()) {
-                    self.calibrate(t);
-                }
-            }
-            // The ball must fly home and hand the window back; it ends with the worker's result.
-            "cal-cancel" if self.cal.ball.is_none() && !self.cal.ball_pending => self.cal = CalState::default(),
-            "cal-cancel" => {}
-            "cal-reset" => {
-                self.s.calibration = Default::default();
-                let _ = self.vision.send(vision::Cmd::SetCalibration(self.s.calibration.clone()));
-            }
-            "test-sound" => {
-                let _ = self.audio.send(audio::Cmd::Alarm { sound: self.s.sound.clone(), volume: self.s.volume, looping: false });
-            }
-            "stop-sound" => {
-                let _ = self.audio.send(audio::Cmd::Stop);
-            }
-            "preview-alert" => self.preview_alert(ctx),
-            "feedback" => {
-                let ctx = ctx.clone();
-                crate::feedback::send(v["message"].as_str().unwrap_or_default(), v["contact"].as_str().unwrap_or_default(), move || ctx.request_repaint());
-            }
-            "open-github" => {
-                let _ = std::process::Command::new("explorer").arg(env!("CARGO_PKG_REPOSITORY")).spawn();
-            }
-            "open-memes" => {
-                let dir = self.media_dir();
-                let _ = std::fs::create_dir_all(&dir);
-                let _ = std::process::Command::new("explorer").arg(&dir).spawn();
-            }
-            "pill-home" => self.s.overlay_pos = None,
-            "calc" => {
-                self.calc_open = true;
-                self.calc_min = false;
-                self.calc.open();
-            }
-            "quit" => {
-                self.shutdown();
-                std::process::exit(0);
-            }
-            "tour-done" => self.s.tour_done = true,
-            // The dashboard is recording a shortcut: release every binding meanwhile.
-            "bind-capture" => hotkeys::pause(v["on"].as_bool().unwrap_or(false)),
-            "dashboard-closed" => hotkeys::pause(false),
-            "keys-default" => {
-                self.s.keybinds = Default::default();
-                hotkeys::set(&self.s.keybinds);
-            }
-            "dashboard-error" => self.cam.error = v["error"].as_str().map(|e| format!("Window failed: {e}")),
-            _ => {}
+        if self.s.overlay_click_through != self.click_through {
+            self.set_click_through(self.s.overlay_click_through, ctx);
         }
-    }
-
-    /// Snapshot for the dashboard (`/state`).
-    fn publish_state(&mut self) {
-        let goal = self.s.daily_goal_min;
-        let score = self.stats.score(goal);
-        let goal_streak = self.stats.goal_streak(goal);
-        let clean = self.stats.clean_streak;
-        let day = self.stats.today().clone();
-        let task_today = crate::config::today_string();
-        let task_year_total: u32 = self.tasks.history.iter().rev().take(366).map(|d| d.completed_focus).sum();
-        let every = self.s.long_break_every.max(1);
-        let sounds: Vec<[String; 2]> = audio::BUILTINS
-            .iter()
-            .map(|b| [format!("b:{b}"), b.to_string()])
-            .chain(memes::media_files(&self.media_dir(), &["mp3", "wav"]).into_iter().map(|p| {
-                let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                [format!("f:{}", p.display()), name]
-            }))
-            .collect();
-        let mut meme_opts = vec![["Random".to_string(), "A cat that fits the moment".to_string()]];
-        meme_opts.extend(memes::BUILTINS.iter().map(|b| [format!("b:{b}"), b.to_string()]));
-        meme_opts.push(["UserFolder".into(), "From my memes folder".into()]);
-        meme_opts.push(["Off".into(), "No picture".into()]);
-        let (cap_seq, cap_bind) = hotkeys::captured();
-        let (fb_seq, fb_result) = crate::feedback::status();
-        let state = json!({
-            "timer": {
-                "phase": match self.pomo.phase { Phase::Focus => "focus", Phase::ShortBreak => "short", Phase::LongBreak => "long" },
-                "remaining": self.pomo.remaining,
-                "running": self.pomo.running,
-                "started": self.pomo_started(),
-                "brb": self.pomo.brb,
-                "held": self.pomo.distracted_hold,
-                "added": self.pomo.block_added_secs,
-                "round": self.pomo.completed_focus % every + 1,
-                "every": every,
-            },
-            "alarm": self.alarm_active(),
-            "cam": {
-                "enabled": self.s.camera_enabled,
-                "error": self.cam.error,
-                "cameras": self.cam.cameras,
-                "calibrated": calibration_counts(&self.s.calibration),
-            },
-            "cal": {
-                "target": self.cal.target.map(cal_name),
-                "progress": self.cal.progress,
-                "samples": self.cal.samples,
-                "error": self.cal.error,
-                "done": self.cal_done,
-                "waiting": self.cal.waiting,
-            },
-            "today": {
-                "focus_secs": day.focus_secs,
-                "goal_min": goal,
-                "score": score,
-                "blocks": day.blocks,
-                "distractions": day.distractions,
-                "clean_streak": clean,
-                "goal_streak": goal_streak,
-            },
-            "task_data": {
-                "tasks": self.tasks.tasks,
-                "ideas": self.tasks.ideas,
-                "history": self.tasks.history,
-                "active": self.tasks.active_task,
-                "today": task_today,
-                "streak": self.tasks.current_streak(&task_today),
-                "year_total": task_year_total,
-            },
-            "settings": self.s,
-            "tour_done": self.s.tour_done,
-            "hotkeys": hotkeys::ALL.iter().map(|(hk, k, d)| json!({
-                "id": k,
-                "label": d,
-                "keys": self.s.keybinds.get(*hk).map(|b| b.label()),
-                "taken": hotkeys::taken().contains(hk),
-            })).collect::<Vec<_>>(),
-            "bind_captured": { "seq": cap_seq, "bind": cap_bind },
-            "feedback": {
-                "enabled": crate::feedback::WEBHOOK.is_some(),
-                "max": crate::feedback::MAX_LEN,
-                "seq": fb_seq,
-                "sending": fb_seq > 0 && fb_result.is_none(),
-                "error": fb_result.and_then(|r| r.err()),
-            },
-            "startup_error": self.startup_error,
-            "demo_sheet": self.demo.as_ref().and_then(|d| d.sheet),
-            "sounds": sounds,
-            "memes": meme_opts,
-        });
-        *self.dash_shared.state.lock().unwrap() = state.to_string();
+        if new.camera_index != old.camera_index {
+            self.cam.error = None;
+            self.s.camera_name = self.camera_name();
+            self.send_calibrations();
+        }
+        if new.keybinds != old.keybinds {
+            hotkeys::set(&self.s.keybinds);
+        }
+        if new.launch_at_startup != old.launch_at_startup {
+            self.startup_error = crate::autostart::apply(self.s.launch_at_startup).err();
+        }
+        if new.phone != old.phone {
+            self.sync_phone_link();
+        }
     }
 
     // ---------------------------------------------------------------- alerts
@@ -803,9 +709,6 @@ impl App {
             // First run: open the main window, which starts the guided tour.
             self.open_dashboard();
         }
-        while let Ok(v) = self.dash_rx.try_recv() {
-            self.dash_action(v, ctx);
-        }
 
         while let Ok(k) = self.keys.try_recv() {
             match k {
@@ -872,69 +775,61 @@ impl App {
                         }
                     }
                 }
-                vision::Msg::CalProgress { target, progress, samples } => {
-                    if self.cal.target == Some(target) {
-                        self.cal.progress = progress;
-                        self.cal.samples = samples;
-                    }
-                }
-                vision::Msg::Calibrated { target, samples, error } => {
-                    // A cancelled step's late result is dropped.
-                    if self.cal.target != Some(target) {
+                vision::Msg::Calibrated(result) => {
+                    // A late result after the tour was abandoned is dropped.
+                    if self.cal.tour != Some(TourKind::Calibrate) {
                         continue;
                     }
-                    let mut ball = self.cal.ball.take();
-                    if let Some(b) = ball.as_mut() {
-                        b.sampling_done();
-                    }
-                    self.cal = CalState { ball, ..Default::default() };
+                    self.end_tour();
                     self.cal_done += 1;
-                    if let Some(e) = error {
-                        self.cal.error = Some(e);
-                    } else {
-                        let count = samples.len();
-                        if matches!(target, CalTarget::Screen | CalTarget::Book) && count > 0 {
-                            let n = count as f32;
-                            let avg = |i: usize| samples.iter().map(|s| s.values[i]).sum::<f32>() / n;
-                            let p = crate::config::Pose {
-                                yaw: avg(0) / 70.0,
-                                pitch: avg(1) / 75.0 + 0.62,
-                                roll: avg(2),
-                                area: avg(9),
-                                center: [avg(10), avg(11)],
-                            };
-                            match target {
-                                CalTarget::Screen => self.s.calibration.screen = Some(p),
-                                CalTarget::Book => self.s.calibration.book = Some(p),
-                                CalTarget::Away => {}
-                            }
-                        }
-                        match target {
-                            CalTarget::Screen => self.s.calibration.screen_samples = samples,
-                            CalTarget::Book => self.s.calibration.book_samples = samples,
-                            CalTarget::Away => self.s.calibration.away_samples = samples,
-                        }
-                        let _ = self.vision.send(vision::Cmd::SetCalibration(self.s.calibration.clone()));
+                    self.cal_result = Some(result.map(|t| self.save_tour(t)));
+                }
+                vision::Msg::Checked { steps, error } => {
+                    if self.cal.tour != Some(TourKind::Check) {
+                        continue;
+                    }
+                    self.end_tour();
+                    self.check = Some((steps, error));
+                    self.check_done += 1;
+                }
+                vision::Msg::Anchored(result) => {
+                    if self.cal.tour != Some(TourKind::Anchor) {
+                        continue;
+                    }
+                    self.end_tour();
+                    if result.as_ref().is_ok_and(|a| a.recalibrate) {
+                        self.info(
+                            copy::Line {
+                                title: "Tracking drifted".into(),
+                                body: "Your eyes read far from the centre ball, more than a nudge can fix. Calibrate again when you have a minute.".into(),
+                            },
+                            10.0,
+                        );
+                    }
+                    self.anchor = Some(result);
+                }
+                // The worker's tour clock starts now: the ball's cues start with it.
+                vision::Msg::TourStarted => {
+                    if let Some(b) = self.cal.ball.as_mut() {
+                        b.sampling_started();
                     }
                 }
-                vision::Msg::Ready(ready) => self.vision_ready = ready,
                 vision::Msg::Error(e) => {
-                    if self.cal.target.is_some() {
-                        let mut ball = self.cal.ball.take();
-                        if let Some(b) = ball.as_mut() {
-                            b.sampling_done();
+                    match self.cal.tour {
+                        Some(TourKind::Check) => {
+                            self.check = Some((Vec::new(), Some(e.clone())));
+                            self.check_done += 1;
                         }
-                        self.cal = CalState { error: Some(e.clone()), ball, ..Default::default() };
-                        self.cal_done += 1;
+                        Some(TourKind::Calibrate) => {
+                            self.cal_result = Some(Err(e.clone()));
+                            self.cal_done += 1;
+                        }
+                        Some(TourKind::Anchor) => self.anchor = Some(Err(e.clone())),
+                        None => {}
                     }
+                    self.end_tour();
                     self.cam.error = Some(e);
                 }
-            }
-        }
-        if self.cal.waiting && self.vision_ready {
-            self.cal.waiting = false;
-            if let Some(target) = self.cal.target {
-                let _ = self.vision.send(vision::Cmd::Calibrate { camera: self.s.camera_index, target });
             }
         }
         while let Ok(fg) = self.screen_rx.try_recv() {
@@ -942,6 +837,26 @@ impl App {
                 actions.extend(self.policy.on_screen(fg.as_ref(), now, &self.s));
             }
             self.fg = fg;
+        }
+        // The phone link: a distracting app opened on the phone counts during focus.
+        while let Ok(crate::phone::Event::Opened(app)) = self.phone.rx.try_recv() {
+            if self.policy_live {
+                actions.extend(self.policy.on_phone_app(&app, now, &self.s));
+            }
+        }
+        if self.phone.server.is_some() {
+            if let Ok(mut status) = self.phone.shared.status.lock() {
+                *status = crate::phone::Status {
+                    focus: self.pomo.focusing(),
+                    phase: match self.pomo.phase {
+                        Phase::Focus => "focus",
+                        Phase::ShortBreak => "short_break",
+                        Phase::LongBreak => "long_break",
+                    },
+                    remaining_secs: self.pomo.remaining,
+                    running: self.pomo.running,
+                };
+            }
         }
         // The demo shows its own scripted alerts, whatever the camera and screen make of the room.
         if self.demo.is_none() {
@@ -995,6 +910,15 @@ impl App {
                 Event::BrbOverdue => self.raise_alarm(Kind::BrbOverdue, ctx),
             }
         }
+        // Re-centre tracking once per focus block, as it starts running; if a calibration or
+        // Check tracking is still on, as soon as it ends.
+        if self.pomo.phase != Phase::Focus || !self.pomo.started {
+            self.block_anchored = false;
+        } else if self.pomo.focusing() && !self.block_anchored {
+            let mapped = self.s.camera_calibrations(&self.camera_name()).iter().any(|c| c.map.is_some());
+            let wanted = self.s.recentre_each_block && self.s.camera_enabled && self.demo.is_none() && mapped;
+            self.block_anchored = !wanted || self.start_tour(TourKind::Anchor);
+        }
         let earned = self.pomo.earned_secs - self.earned_seen;
         if earned >= 1.0 {
             let seconds = earned as u64;
@@ -1032,16 +956,11 @@ impl App {
         // keeps the camera running even while the screen step hides the window: closing it there
         // and reopening it for sampling fed the step dark warm-up frames.
         let dash_open = self.dash.is_visible();
-        let want_preview = ((dash_open && self.s.camera_enabled) || self.cal.target.is_some()).then_some(self.s.camera_index);
+        let want_preview = ((dash_open && self.s.camera_enabled) || self.cal.tour.is_some()).then_some(self.s.camera_index);
         if want_preview != self.preview_cam {
             let _ = self.vision.send(vision::Cmd::Preview(want_preview));
             self.preview_cam = want_preview;
         }
-        if dash_open && (self.last_publish.elapsed().as_millis() >= 200 || !self.dash_was_open) {
-            self.publish_state();
-            self.last_publish = Instant::now();
-        }
-        self.dash_was_open = dash_open;
 
         // Repaint cadence: animation only while an alert card is up, else often enough for the clocks.
         if self.alert.is_some() {
@@ -1102,24 +1021,32 @@ fn list_cameras() -> Vec<String> {
     crate::camera::list()
 }
 
-fn cal_target(name: &str) -> Option<CalTarget> {
-    match name {
-        "screen" => Some(CalTarget::Screen),
-        "book" => Some(CalTarget::Book),
-        "away" => Some(CalTarget::Away),
-        _ => None,
-    }
+/// The settings the app acts on when the main window changes them (`App::settings_changed`).
+/// Taken each main-window frame instead of a copy of all the settings, calibration samples
+/// included; all of it is plain values. The phone link's key is synced where it is renewed.
+#[derive(Clone, PartialEq)]
+struct Reacts {
+    preview_mesh: bool,
+    down_is_book: bool,
+    durations: [u32; 3],
+    click_through: bool,
+    camera_index: u32,
+    keybinds: crate::hotkeys::Keybinds,
+    launch_at_startup: bool,
+    phone: (bool, u16),
 }
 
-fn cal_name(t: CalTarget) -> &'static str {
-    match t {
-        CalTarget::Screen => "screen",
-        CalTarget::Book => "book",
-        CalTarget::Away => "away",
+impl Reacts {
+    fn of(s: &Settings) -> Reacts {
+        Reacts {
+            preview_mesh: s.preview_mesh,
+            down_is_book: s.down_is_book,
+            durations: [s.focus_min, s.short_break_min, s.long_break_min],
+            click_through: s.overlay_click_through,
+            camera_index: s.camera_index,
+            keybinds: s.keybinds.clone(),
+            launch_at_startup: s.launch_at_startup,
+            phone: (s.phone_link, s.phone_link_port),
+        }
     }
-}
-
-/// Samples collected per target, for the dashboard summary.
-fn calibration_counts(c: &crate::config::Calibration) -> Value {
-    json!({ "screen": c.screen_samples.len(), "book": c.book_samples.len(), "away": c.away_samples.len() })
 }

@@ -3,6 +3,7 @@
 mod app;
 mod audio;
 mod autostart;
+mod bounds;
 mod ball;
 mod calc;
 mod camera;
@@ -11,8 +12,10 @@ mod copy;
 mod expr;
 mod fold;
 mod feedback;
+mod gaze_map;
 mod hotkeys;
 mod memes;
+mod phone;
 mod policy;
 mod pomodoro;
 mod screen;
@@ -21,7 +24,6 @@ mod tasks;
 mod tray;
 mod ui;
 mod vision;
-mod web;
 mod window_frame;
 
 use eframe::egui;
@@ -31,12 +33,19 @@ impl eframe::App for app::App {
         self.tick(ctx);
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if self.root_hwnd == 0 {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(RawWindowHandle::Win32(h)) = frame.window_handle().map(|h| h.as_raw()) {
+                self.root_hwnd = h.hwnd.get();
+            }
+        }
         let ctx = ui.ctx().clone();
         self.demo_backdrop(&ctx);
         self.pill_ui(ui);
         self.alert_window(&ctx);
         self.calc_window(&ctx);
+        self.dashboard_window(&ctx);
         window_frame::remove_overlay_frames();
     }
 
@@ -52,6 +61,9 @@ impl eframe::App for app::App {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
+        Some("--diag") if args.get(2).map(String::as_str) == Some("--watch") => {
+            return diag_watch(args.get(3).and_then(|s| s.parse().ok()).unwrap_or(20.0));
+        }
         Some("--diag") => return diag(&args[2..]),
         Some("--diag-screen") => return screen::diag(),
         _ => {}
@@ -113,18 +125,112 @@ fn main() {
 pub const RESTART_ENV: &str = "LOCKIN_RESTART";
 
 /// One overlay at a time (hotkeys and the camera are exclusive anyway). A restarted instance
-/// waits for the old one to exit (its mutex is then abandoned and passes to us).
+/// waits for the old one to exit (its mutex is then abandoned and passes to us). The mutex is per
+/// data folder: an instance started with its own `LOCKIN_DATA_DIR` (testing, demos) runs beside
+/// the user's, never on the same settings.
 fn single_instance() -> bool {
-    use windows::core::w;
+    use std::hash::{Hash, Hasher};
+    use windows::core::HSTRING;
     use windows::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0};
     use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
     let wait_ms = if std::env::var_os(RESTART_ENV).is_some() { 15_000 } else { 0 };
-    // Children (WebView2) need not see it.
+    // Children (the restarted instance aside) need not see it.
     std::env::remove_var(RESTART_ENV);
+    let name = match std::env::var_os("LOCKIN_DATA_DIR") {
+        None => "Local\\LockIn.SingleInstance".to_string(),
+        Some(dir) => {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            dir.hash(&mut h);
+            format!("Local\\LockIn.SingleInstance.{:016x}", h.finish())
+        }
+    };
     // SAFETY: named mutex lives for the process lifetime (handle intentionally leaked).
     unsafe {
-        let Ok(m) = CreateMutexW(None, false, w!("Local\\LockIn.SingleInstance")) else { return false };
+        let Ok(m) = CreateMutexW(None, false, &HSTRING::from(name)) else { return false };
         matches!(WaitForSingleObject(m, wait_ms), WAIT_OBJECT_0 | WAIT_ABANDONED)
+    }
+}
+
+/// `lockin --diag --watch [secs]`: the live camera's label four times a second, judged exactly as
+/// the app's live checks are (`policy::judge`: the selected camera's screen map, positions blended
+/// by distance, head pose for eyes too small, the tracking-quality gate), one line per check: to
+/// see where the label changes while you move, turn or sit back. `at` is where the screen map puts
+/// the look (0..1 is on the monitor); `quality` is the frame's score and what lowered it.
+fn diag_watch(secs: f64) {
+    use std::time::{Duration, Instant};
+    let mut settings = config::Settings::load();
+    let _ = camera::startup();
+    let cameras = camera::list();
+    settings.adopt_cameras(&cameras);
+    let calibrations = settings.camera_calibrations(settings.camera_in_use(&cameras));
+    let names = config::position_names(&calibrations);
+    let face = vision::FaceModel::load().expect("face model");
+    let mesh = vision::MeshModel::load().expect("face mesh model");
+    let mut cam = camera::Camera::open(settings.camera_index).expect("open camera");
+    let mut f = camera::Frame { width: 0, height: 0, bgra: Vec::new() };
+    println!("{:?}, {} calibrated positions; {secs:.0} s", settings.camera_in_use(&cameras), calibrations.len());
+    println!("{:>5}  {:<7} {:>6} {:>6} {:>6} {:>11} {:>11} {:>6} {:<6}  why · quality", "s", "label", "yaw", "pitch", "head↓", "at", "eyes px", "margin", "pos");
+    let started = Instant::now();
+    let mut position = None;
+    let mut jitter = vision::JitterMeter::default();
+    let mut i = 0u32;
+    while started.elapsed().as_secs_f64() < secs {
+        std::thread::sleep((started + Duration::from_millis(250 * i as u64)).saturating_duration_since(Instant::now()));
+        i += 1;
+        cam.grab(&mut f).expect("grab");
+        let t = started.elapsed().as_secs_f64();
+        let Some(d) = face.detect(&f).unwrap() else {
+            jitter.update(None);
+            println!("{t:>5.1}  Absent");
+            continue;
+        };
+        let down = settings.down_is_book;
+        let Some(m) = mesh.detect(&f, &d, false).unwrap() else {
+            jitter.update(None);
+            let q = vision::frame_quality(&f, &d, None, None, None);
+            let j = policy::judge(&calibrations, &policy::NO_CALIBRATION, Some(d.pose()), None, down, q);
+            println!("{t:>5.1}  (no mesh: head pose) {:?} · {}", j.gaze.map(|g| g.0), quality_text(&q));
+            continue;
+        };
+        let d = m.face_box(d.score, f.width as f32 / f.height as f32);
+        let s = vision::feature_sample(&d, &m);
+        position = policy::select_position(&calibrations, d.pose(), position);
+        let cal = position.and_then(|i| calibrations.get(i)).unwrap_or(&policy::NO_CALIBRATION);
+        let q = vision::frame_quality(&f, &d, Some(&m), Some(&s), jitter.update(Some(&s)));
+        let j = policy::judge(&calibrations, cal, Some(d.pose()), Some(&s), down, q);
+        let eyes = format!("{:.0} / {:.0}", s.eye_px[0], s.eye_px[1]);
+        let pos = position.map_or("none", |i| names[i]);
+        let label = match (j.gaze, j.decision) {
+            // Head pose for eyes too small.
+            (Some((g, _)), Some(r)) if matches!(r.why, policy::Why::Unsure(_)) => format!("{g:?}*"),
+            (Some((g, _)), _) => format!("{g:?}"),
+            (None, _) if j.low_quality => "(poor)".into(),
+            (None, _) => "(hold)".into(),
+        };
+        match j.decision {
+            Some(r) => println!(
+                "{t:>5.1}  {label:<7} {:>6.1} {:>6.1} {:>6.1} {:>11} {eyes:>11} {:>5.1}x {pos:<6}  {}{} · {}",
+                r.yaw,
+                r.pitch,
+                s.values[1],
+                format!("{:.2}, {:.2}", r.uv[0], r.uv[1]),
+                r.noise,
+                r.why.text(),
+                r.blend.map_or(String::new(), |t| format!(" ({:.0}% leaned back)", t * 100.0)),
+                quality_text(&q)
+            ),
+            None => println!("{t:>5.1}  {label:<7} {:>39} {eyes:>11} {:>6} {pos:<6}  not calibrated: head pose · {}", "", "", quality_text(&q)),
+        }
+    }
+}
+
+/// "quality 82%" or "quality 41% (too dark, eyes too small)".
+fn quality_text(q: &policy::Quality) -> String {
+    if q.issues.is_empty() {
+        format!("quality {:.0}%", q.score * 100.0)
+    } else {
+        let issues: Vec<&str> = q.issues.iter().map(policy::Issue::text).collect();
+        format!("quality {:.0}% ({})", q.score * 100.0, issues.join(", "))
     }
 }
 
@@ -134,8 +240,18 @@ fn single_instance() -> bool {
 fn diag(images: &[String]) {
     use std::time::{Duration, Instant};
     let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
-    let settings = config::Settings::load();
-    let (calibration, gaze_mode) = (settings.calibration, settings.gaze_mode);
+    let mut settings = config::Settings::load();
+    let cameras = if images.is_empty() {
+        let _ = camera::startup();
+        camera::list()
+    } else {
+        Vec::new()
+    };
+    settings.adopt_cameras(&cameras);
+    // Live: the positions calibrated with the camera opened below; images: every position.
+    let calibrations = if images.is_empty() { settings.camera_calibrations(settings.camera_in_use(&cameras)) } else { settings.calibrations.clone() };
+    let down = settings.down_is_book;
+    let names = config::position_names(&calibrations);
     let t = Instant::now();
     let face = vision::FaceModel::load().expect("face model");
     println!("face model load {:.0} ms", ms(t));
@@ -153,29 +269,52 @@ fn diag(images: &[String]) {
         let t = Instant::now();
         let o = obj.detect(f).unwrap();
         let l2 = ms(t);
+        println!("  capture {}x{}", f.width, f.height);
         match d {
             Some(d) => {
+                // Side of the square the mesh resamples to 256 px: under 256 it is enlarged.
+                let crop = (d.rect[2] * f.width as f32).max(d.rect[3] * f.height as f32) * 1.5;
+                println!("  face crop {crop:.0} camera px -> 256 mesh px");
                 let gaze = m.as_ref().map(|m| m.direction());
                 let overlays = m.as_ref().map(|m| m.overlays()).unwrap_or_default();
                 let feature = m.as_ref().map(|m| vision::feature_sample(&d, m));
-                let classified = feature
-                    .as_ref()
-                    .and_then(|s| policy::classify_gaze_features(s, &calibration, gaze_mode))
-                    .unwrap_or((policy::classify_gaze(d.pose(), &calibration), 0.45));
+                let position = policy::select_position(&calibrations, d.pose(), None);
+                let calibration = position.and_then(|i| calibrations.get(i)).unwrap_or(&policy::NO_CALIBRATION);
+                let quality = vision::frame_quality(f, &d, m.as_ref(), feature.as_ref(), None);
+                let judged = policy::judge(&calibrations, calibration, Some(d.pose()), feature.as_ref(), down, quality);
+                let regions = feature.as_ref().and_then(|s| policy::classify_posture(s, &calibrations, down));
                 println!(
-                    "  face {:.2} rect {:?} head {:?} gaze {:?} look {:?} label {:?} confidence {:.2} | person {:.2} phone {:.2} | L1+mesh {l1:.1} ms L2 {l2:.1} ms",
+                    "  face {:.2} rect {:?} head {:?} gaze {:?} look {:?} label {:?} confidence {:.2}{} {} | person {:.2} phone {:.2} | L1+mesh {l1:.1} ms L2 {l2:.1} ms",
                     d.score,
                     d.rect.map(|v| (v * 100.0).round() / 100.0),
                     m.as_ref().map(|m| m.head().map(|v| (v * 10.0).round() / 10.0)),
                     gaze.map(|g| g.map(|v| (v * 100.0).round() / 100.0)),
                     feature.as_ref().map(|s| [s.values[12], s.values[13]].map(|v| (v * 100.0).round() / 100.0)),
-                    classified.0,
-                    classified.1,
+                    judged.gaze.map(|g| g.0),
+                    judged.gaze.map_or(0.0, |g| g.1),
+                    if judged.low_quality { " (held: poor frame)" } else if judged.uncertain { " (held)" } else { "" },
+                    quality_text(&quality),
                     o.person,
                     o.phone
                 );
+                match regions {
+                    Some(r) => println!(
+                        "    regions engine: {:?} ({}) at {:.2}, {:.2} of the screen, gaze yaw {:.1} pitch {:.1} eye gain {:.2}{} margin x{:.2} | position {}",
+                        r.gaze,
+                        r.why.text(),
+                        r.uv[0],
+                        r.uv[1],
+                        r.yaw,
+                        r.pitch,
+                        r.gain,
+                        if r.fitted { " fitted" } else { " default" },
+                        r.noise,
+                        position.map_or("none", |i| names[i])
+                    ),
+                    None => println!("    regions engine: not calibrated (head pose)"),
+                }
                 for (i, e) in overlays.iter().enumerate() {
-                    println!("    eye {i}: iris [{:.4}, {:.4}] r {:.4} open {:.3} contour {}", e.iris[0], e.iris[1], e.iris_r, e.open, e.contour.len());
+                    println!("    eye {i}: iris [{:.4}, {:.4}] r {:.4} open {:.3} width {:.1} px contour {}", e.iris[0], e.iris[1], e.iris_r, e.open, e.px, e.contour.len());
                 }
             }
             None => println!(
@@ -184,17 +323,17 @@ fn diag(images: &[String]) {
             ),
         }
     };
-    // Stage timings at the preview cadence: YuNet, mesh alone, mesh plus blendshapes, and the
+    // Stage timings at the preview cadence: face detector, mesh alone, mesh plus blendshapes, and the
     // tracked path the worker takes between detections (mesh seeded from the last frame's mesh).
     let timings = |grab: &mut dyn FnMut(&mut camera::Frame)| {
         let mut f = camera::Frame { width: 0, height: 0, bgra: Vec::new() };
         let mut stages: [(&str, Vec<f64>); 6] = [
             ("grab (wait for frame)", Vec::new()),
-            ("YuNet face box", Vec::new()),
-            ("mesh only (Gaze only)", Vec::new()),
-            ("mesh + blendshapes", Vec::new()),
-            ("tracked check, Gaze only", Vec::new()),
-            ("tracked check, Gaze, head and position", Vec::new()),
+            ("face detector box", Vec::new()),
+            ("mesh only (live checks)", Vec::new()),
+            ("mesh + blendshapes (calibration)", Vec::new()),
+            ("tracked check (live)", Vec::new()),
+            ("tracked check + blendshapes (calibration)", Vec::new()),
         ];
         let mut seed: Option<vision::Face> = None;
         let started = Instant::now();
@@ -237,10 +376,10 @@ fn diag(images: &[String]) {
         }
     };
     if images.is_empty() {
-        let _ = camera::startup();
-        println!("cameras: {:?}", camera::list());
+        let name = settings.camera_in_use(&cameras);
+        println!("cameras: {cameras:?}; opening {name:?} ({} calibrated positions)", calibrations.len());
         let opened = Instant::now();
-        let mut cam = camera::Camera::open(0).expect("open camera");
+        let mut cam = camera::Camera::open(settings.camera_index).expect("open camera");
         let mut f = camera::Frame { width: 0, height: 0, bgra: Vec::new() };
         let luma = |f: &camera::Frame| f.bgra.chunks_exact(4).map(|p| p[1] as u64).sum::<u64>() / (f.width * f.height).max(1) as u64;
         println!("warm-up (ms since open: mean brightness/255):");
