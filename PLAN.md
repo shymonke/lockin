@@ -1,12 +1,15 @@
 # LockIn implementation state
 
 ## Done (verified)
-- Prior independent suite reported 101 passing tests before the latest UI work. Not proof of current tree.
+- Independent `cargo test --profile fast -j 1`: 109 passed, 0 failed after startup package edits. Green checkpoint `284a67c` on `wip/native-dashboard`, not pushed.
 - Recovered user requirements and exact screenshot paths under `D:/1 abhis/STUDY/.scratch/lockin-review3-image1.png` through `image7.png`.
+- `cargo build --profile fast -j 1` passed; executable `target/fast/lockin.exe`.
+- Physical startup smoke in unique `.scratch/lockin-startup-smoke-data` (PID 13804): new face-readiness/Stop card observed, empty-camera timeout returned dashboard with explicit face-not-seen error, retry plus visible Stop returned "Stopped before the end; nothing was changed." Evidence `.scratch/smoke-cal-wait.png`, `smoke-cal-expired.png`, `smoke-stopped.png` under parent directory.
 
 ## In progress
-- Step 0 checkpoint: running `cargo test --profile fast -j 1` on current tree. Commit only if green, on `wip/native-dashboard`, message `WIP: native egui dashboard, calibration redesign, review fixes`. Never push.
-- Latest Opus implementation handoff claimed 107 passing tests in target-review, but independent verification is pending. It produced `target-review/fast/lockin-turn2.exe`; attempted isolated launcher did not leave that process running. No GUI pass claimed.
+- Current startup hang package is built, regression-tested, and physically verified for no-face timeout and Stop cancellation. Remaining acceptance checks are queued below, not claimed complete.
+- Fresh startup package removed the readiness deadlock: start worker preflight immediately, bounded face check, startup Stop/Esc, deterministic cancellation/deadline regressions. Targets src/ball.rs, src/app.rs, src/vision.rs, README.md. Included in green checkpoint.
+- Isolated launcher must use a UNIQUE data directory: earlier wrapper launches exited due to existing single-instance mutex. Space-free PowerShell wrapper through Cua successfully launched isolated PID 13804. Direct Cua exe launch PID 24892 used default real data; no data-edit actions taken there.
 
 ## Queue (packages in order)
 1. Review non-UI fixes: shortcut recovery with unknown/malformed entries (`src/config.rs`, `src/hotkeys.rs`); unclear-camera grace timing (`src/policy.rs`, `src/vision.rs`). Split corrective packages by nonoverlapping files if needed.
@@ -21,7 +24,8 @@
 - Hardware scenarios unavailable on this machine must be marked unverified, not passed.
 
 ## Blocked
-- No current confirmed provider blocker. Previous sessions encountered Anthropic 429s.
+- Final Codex review blocked: `gpt-6.1` rejected with model_not_found for ChatGPT account; `gpt-6.1-sol` failed provider initialization twice ("session ended while waiting for initialize: failed"). No completed independent review.
+- Cua cleanup limitation: kill_app rejects its earlier launch PID 13804 as foreign process; shell Stop-Process lacks access. Smoke instance may remain open. Do not conflate old and test instances.
 - Latest Opus handoff admits blank calibration resize frames (up to 0.35 s) and possible keyboard-focus refusal; investigate actual UI before acceptance.
 
 ## Decisions
