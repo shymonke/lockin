@@ -297,9 +297,9 @@ pub fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// Copy an unreadable store to `<name>.unreadable-<secs>` beside it, never over an earlier copy:
-/// a name already taken (same second, clock moved back) gets `-1`, `-2`… appended.
-fn keep_unreadable(path: &Path, bytes: &[u8]) -> std::io::Result<std::path::PathBuf> {
+/// Copy an unreadable data file to `<name>.unreadable-<secs>` beside it, never over an earlier
+/// copy: a name already taken (same second, clock moved back) gets `-1`, `-2`… appended.
+pub(crate) fn keep_unreadable(path: &Path, bytes: &[u8]) -> std::io::Result<std::path::PathBuf> {
     use std::io::Write;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("tasks.json");
     let stem = format!("{name}.unreadable-{}", now_secs());
@@ -333,7 +333,7 @@ fn parse_day(s: &str) -> Option<i64> {
     Some(era * 146_097 + doe - 719_468)
 }
 
-fn atomic_replace(tmp: &Path, destination: &Path) -> std::io::Result<()> {
+pub(crate) fn atomic_replace(tmp: &Path, destination: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;

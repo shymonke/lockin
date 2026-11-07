@@ -338,9 +338,14 @@ Diagnostics (print only, nothing saved):
 
 Data lives in `%APPDATA%\LockIn` (`settings.json`, `stats.json`, `tasks.json`, `memes\`), outside the
 app folder, so a new build reads the same settings; settings it has never seen take their defaults.
-A file it cannot read whole is copied to `settings.json.unreadable` (or `.unreadable-<time>` when
-that exists), and every value it can still read is kept, field by field and each shortcut on its
-own; only the unreadable ones fall back to their defaults, and a card names them. Settings from
+A file it cannot read whole is first copied to `settings.json.unreadable-<time>` (`-1`, `-2`… when
+that name is taken; earlier copies are never overwritten), and every value it can still read is kept,
+field by field and each shortcut on its own; only the unreadable ones fall back to their defaults,
+and a card names them and the copy. A file that exists but cannot be opened (locked by another
+program, no permission), or cannot be copied aside, is left untouched: LockIn runs on defaults or
+the readable values and does not save over it that session, and the card says so. A failed save
+shows a "Couldn't save" card once per failure; settings are tried again on the next change and at
+quit, stats every minute (a failure at quit cannot be shown). Settings from
 before shortcuts, the fold or the themes existed load whole. A `gaze_engine` / `gaze_mode` left by
 0.1.2 (the removed Classic engine) is ignored. If LockIn crashes, the panic message is appended to
 `crash.log` there. `LOCKIN_DATA_DIR` points LockIn at another data folder; an instance started that

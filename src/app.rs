@@ -127,10 +127,20 @@ struct PhoneLink {
     wake: egui::Context,
 }
 
+/// A settings or stats write that failed, kept until that file saves again.
+struct SaveFailure {
+    file: &'static str,
+    error: String,
+    /// The card has been shown; the same failure again stays quiet.
+    shown: bool,
+}
+
 pub struct App {
     pub s: Settings,
     saved_s: Settings,
     dirty_at: Option<Instant>,
+    /// Failed writes, shown once each (when no other card is up) until that file saves again.
+    save_failures: Vec<SaveFailure>,
     pub stats: Stats,
     pub tasks: TaskStore,
     pub pomo: Pomodoro,
@@ -229,6 +239,7 @@ impl App {
             saved_s: s.clone(),
             s,
             dirty_at: None,
+            save_failures: Vec::new(),
             stats: Stats::load(),
             tasks: TaskStore::load(),
             policy: Policy::default(),
@@ -307,11 +318,10 @@ impl App {
         app.s.adopt_cameras(&app.cam.cameras);
         app.send_calibrations();
         app.sync_phone_link();
-        if let Some(note) = app.tasks.load_note.take() {
-            app.info(copy::Line { title: "Your task list couldn't be loaded".into(), body: note }, 30.0);
-        }
-        if let Some(note) = crate::config::take_load_note() {
-            app.info(copy::Line { title: "Some saved settings couldn't be read".into(), body: note }, 30.0);
+        // One card for every file that could only be read in part: a second card would replace the first.
+        let notes: Vec<String> = app.tasks.load_note.take().into_iter().chain(crate::config::take_load_note()).collect();
+        if !notes.is_empty() {
+            app.info(copy::Line { title: "Some saved data couldn't be read".into(), body: notes.join("\n\n") }, 30.0);
         }
         app
     }
@@ -626,6 +636,18 @@ impl App {
         });
     }
 
+    /// Record how a settings/stats write went, so a failure reaches the user instead of vanishing.
+    fn saved(&mut self, file: &'static str, result: std::io::Result<()>) {
+        let error = match result {
+            Ok(()) => return self.save_failures.retain(|f| f.file != file),
+            Err(e) => e.to_string(),
+        };
+        if !self.save_failures.iter().any(|f| f.file == file && f.error == error) {
+            self.save_failures.retain(|f| f.file != file);
+            self.save_failures.push(SaveFailure { file, error, shown: false });
+        }
+    }
+
     /// Settings "Preview alert": show a warning card with the current meme choice.
     pub fn preview_alert(&mut self, ctx: &egui::Context) {
         let kind = Kind::Site("x.com".into());
@@ -800,7 +822,7 @@ impl App {
                     // Flip what Windows will actually do, so the tray checkmark and the toggle agree.
                     self.s.launch_at_startup = !crate::autostart::enabled();
                     self.startup_error = crate::autostart::apply(self.s.launch_at_startup).err();
-                    self.s.save();
+                    self.saved("settings.json", self.s.save());
                 }
                 Hotkey::Restart => {
                     self.shutdown();
@@ -934,7 +956,7 @@ impl App {
                         self.stats.best_clean_streak = self.stats.best_clean_streak.max(self.stats.clean_streak);
                     }
                     self.block_clean = true;
-                    self.stats.save();
+                    self.saved("stats.json", self.stats.save());
                     if self.alarm_active() {
                         self.clear_alarm(false);
                     }
@@ -991,18 +1013,27 @@ impl App {
                 self.user_meme = None;
             }
         }
+        // A failed save waits for a free moment: replacing an alarm or question with it would lose that.
+        if self.alert.is_none() {
+            if let Some(f) = self.save_failures.iter_mut().find(|f| !f.shown) {
+                f.shown = true;
+                let line = copy::Line { title: format!("Couldn't save {}", f.file), body: f.error.clone() };
+                self.info(line, 30.0);
+            }
+        }
 
-        // Persist settings (debounced; drags change positions every frame).
+        // Persist settings (debounced; drags change positions every frame). A failed write is
+        // tried again on the next change and at quit.
         if self.s != self.saved_s {
             let at = *self.dirty_at.get_or_insert_with(Instant::now);
             if at.elapsed().as_secs_f32() > 1.5 {
-                self.s.save();
+                self.saved("settings.json", self.s.save());
                 self.saved_s = self.s.clone();
                 self.dirty_at = None;
             }
         }
         if self.last_stats_save.elapsed().as_secs() >= 60 {
-            self.stats.save();
+            self.saved("stats.json", self.stats.save());
             self.tasks.save();
             self.last_stats_save = Instant::now();
         }
@@ -1068,8 +1099,9 @@ impl App {
     pub fn shutdown(&mut self) {
         let _ = self.vision.send(vision::Cmd::Quit);
         crate::tray::remove();
-        self.s.save();
-        self.stats.save();
+        // LockIn is closing: no window is left to report a failed write in.
+        let _ = self.s.save();
+        let _ = self.stats.save();
         self.tasks.save();
     }
 }

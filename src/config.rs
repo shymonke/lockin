@@ -1,7 +1,7 @@
 //! User settings and stats, stored as JSON in `%APPDATA%\LockIn`.
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -501,38 +501,59 @@ pub fn data_dir() -> PathBuf {
     base.join("LockIn")
 }
 
-/// What the last `load` had to leave out, for a notice in the app (`take_load_note`).
-static LOAD_NOTE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// What `load` could not read whole or had to leave alone, for a notice in the app (`take_load_note`).
+static LOAD_NOTES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
-/// A note when a data file could only be read in part (or not at all) at start-up.
+/// Data files that exist but could not be read, or not be backed up before parts of them were
+/// dropped: saving would overwrite the only copy, so `save_to` leaves them alone this run.
+static LEFT_UNTOUCHED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// A note when a data file could only be read in part (or not at all) at start-up; one paragraph
+/// per file.
 pub fn take_load_note() -> Option<String> {
-    LOAD_NOTE.lock().unwrap().take()
+    let notes = std::mem::take(&mut *LOAD_NOTES.lock().unwrap());
+    (!notes.is_empty()).then(|| notes.join("\n\n"))
 }
 
 fn load<T: for<'de> Deserialize<'de> + Serialize + Default>(name: &str) -> T {
-    let path = data_dir().join(name);
-    let Ok(bytes) = std::fs::read(&path) else { return T::default() };
+    let (value, note) = load_from(&data_dir().join(name));
+    LOAD_NOTES.lock().unwrap().extend(note);
+    value
+}
+
+/// `path`'s value, and a note for the user when it could not be read whole.
+fn load_from<T: for<'de> Deserialize<'de> + Serialize + Default>(path: &Path) -> (T, Option<String>) {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (T::default(), None),
+        // Locked or unreadable right now (antivirus, sync tool): the file may be fine, so never
+        // replace it with the defaults.
+        Err(e) => {
+            LEFT_UNTOUCHED.lock().unwrap().push(path.to_path_buf());
+            return (T::default(), Some(format!("{name} couldn't be opened ({e}); defaults are in use and the file is left untouched, so changes this session won't be saved. Restart LockIn.")));
+        }
+    };
     if let Ok(v) = serde_json::from_slice(&bytes) {
-        return v;
+        return (v, None);
     }
     // Written by another build (a value this one doesn't know) or damaged: keep a copy, then keep
     // every value this build can still read instead of starting over from the defaults.
-    let mut backup = data_dir().join(format!("{name}.unreadable"));
-    if backup.exists() {
-        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        backup = data_dir().join(format!("{name}.unreadable-{secs}"));
-    }
-    let _ = std::fs::copy(&path, &backup);
-    let backup_name = backup.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let (value, note) = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+    let (value, outcome) = match serde_json::from_slice::<serde_json::Value>(&bytes) {
         Ok(serde_json::Value::Object(file)) => {
             let (v, dropped) = salvage::<T>(file);
-            (v, format!("{name}: kept everything except {} (back to defaults). The old file is saved as {backup_name}.", dropped.join(", ")))
+            (v, format!("{name}: kept everything except {} (back to defaults).", dropped.join(", ")))
         }
-        _ => (T::default(), format!("{name} was damaged and couldn't be read; defaults are in use. The old file is saved as {backup_name}.")),
+        _ => (T::default(), format!("{name} was damaged and couldn't be read; defaults are in use.")),
     };
-    *LOAD_NOTE.lock().unwrap() = Some(note);
-    value
+    let note = match crate::tasks::keep_unreadable(path, &bytes) {
+        Ok(backup) => format!("{outcome} The old file is saved as {}.", backup.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()),
+        Err(e) => {
+            LEFT_UNTOUCHED.lock().unwrap().push(path.to_path_buf());
+            format!("{outcome} It couldn't be backed up ({e}), so it is left untouched and changes this session won't be saved.")
+        }
+    };
+    (value, Some(note))
 }
 
 /// Settings-like value from a JSON object, field by field: each top-level value (and, for nested
@@ -572,16 +593,26 @@ fn salvage<T: for<'de> Deserialize<'de> + Serialize + Default>(file: serde_json:
     (serde_json::from_value(cur).unwrap_or_default(), dropped)
 }
 
-fn save<T: Serialize>(name: &str, value: &T) {
-    let dir = data_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    if let Ok(json) = serde_json::to_vec_pretty(value) {
-        // Write-then-rename so a crash never leaves a half-written file.
-        let tmp = dir.join(format!("{name}.tmp"));
-        if std::fs::write(&tmp, json).is_ok() {
-            let _ = std::fs::rename(&tmp, dir.join(name));
-        }
+/// Write `value` to `path` (write-then-replace, so a crash never leaves a half-written file).
+/// The error reads as a sentence for the user.
+fn save_to<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if LEFT_UNTOUCHED.lock().unwrap().iter().any(|p| p == path) {
+        return Err(std::io::Error::other(format!(
+            "{name} couldn't be read or backed up at start-up, so it is left untouched; changes this session aren't saved."
+        )));
     }
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    let result = (|| {
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(&tmp, serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?)?;
+        crate::tasks::atomic_replace(&tmp, path)
+    })();
+    result.map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        std::io::Error::new(e.kind(), format!("{name} couldn't be saved ({e})."))
+    })
 }
 
 impl Settings {
@@ -674,8 +705,8 @@ impl Settings {
         self.calibrations.iter().filter(|c| c.camera == camera).cloned().collect()
     }
 
-    pub fn save(&self) {
-        save("settings.json", self);
+    pub fn save(&self) -> std::io::Result<()> {
+        save_to(&data_dir().join("settings.json"), self)
     }
 }
 
@@ -683,8 +714,8 @@ impl Stats {
     pub fn load() -> Self {
         load("stats.json")
     }
-    pub fn save(&self) {
-        save("stats.json", self);
+    pub fn save(&self) -> std::io::Result<()> {
+        save_to(&data_dir().join("stats.json"), self)
     }
 }
 
@@ -833,5 +864,83 @@ mod tests {
         let s: Settings = serde_json::from_str(old).unwrap();
         assert_eq!((s.focus_min, s.short_break_min, s.pill_opacity, s.tour_done), (45, 7, 0.7, true));
         assert_eq!(s.keybinds, crate::hotkeys::Keybinds::default());
+    }
+
+    fn fresh_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("lockin-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_damaged_settings_file_is_copied_aside_without_replacing_earlier_copies() {
+        let dir = fresh_dir("settings-damaged");
+        let path = dir.join("settings.json");
+        // Copies from earlier runs, under the old name and under this second's name, must survive.
+        let earlier = ["settings.json.unreadable".to_string(), format!("settings.json.unreadable-{}", crate::tasks::now_secs())];
+        for name in &earlier {
+            std::fs::write(dir.join(name), name.as_bytes()).unwrap();
+        }
+        let damaged = br#"{"focus_min":45,"pill_theme":"FromTheFuture"}"#;
+        std::fs::write(&path, damaged).unwrap();
+
+        let (s, note): (Settings, _) = load_from(&path);
+        assert_eq!(s.focus_min, 45);
+        let note = note.unwrap();
+        for name in &earlier {
+            assert_eq!(std::fs::read(dir.join(name)).unwrap(), name.as_bytes());
+        }
+        let copies: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("settings.json.unreadable") && !earlier.contains(n))
+            .collect();
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        assert_eq!(std::fs::read(dir.join(&copies[0])).unwrap(), damaged);
+        assert!(note.contains(&copies[0]), "{note}");
+
+        // With the copy kept, saving over the damaged file is safe.
+        save_to(&path, &s).unwrap();
+        let back: Settings = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(back.focus_min, 45);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_data_file_that_cannot_be_read_or_copied_aside_is_never_saved_over() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = fresh_dir("settings-untouched");
+
+        // Held open by another program: defaults this run, and the file outlives later saves.
+        let locked = dir.join("settings.json");
+        std::fs::write(&locked, br#"{"focus_min":45}"#).unwrap();
+        {
+            let _held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&locked).unwrap();
+            let (s, note): (Settings, _) = load_from(&locked);
+            assert_eq!(s.focus_min, Settings::default().focus_min);
+            assert!(note.is_some());
+        }
+        assert!(save_to(&locked, &Settings::default()).is_err());
+        assert_eq!(std::fs::read(&locked).unwrap(), br#"{"focus_min":45}"#);
+
+        // Damaged, and no copy can be made (every backup name taken): the note must not claim a
+        // copy, and the only one is never replaced.
+        let damaged = dir.join("stats.json");
+        std::fs::write(&damaged, b"{ broken").unwrap();
+        let now = crate::tasks::now_secs();
+        for secs in now..now + 3 {
+            for n in 0..100 {
+                let name = if n == 0 { format!("stats.json.unreadable-{secs}") } else { format!("stats.json.unreadable-{secs}-{n}") };
+                std::fs::create_dir(dir.join(name)).unwrap();
+            }
+        }
+        let (stats, note): (Stats, _) = load_from(&damaged);
+        let note = note.unwrap();
+        assert!(!note.contains("saved as"), "{note}");
+        assert!(save_to(&damaged, &stats).is_err());
+        assert_eq!(std::fs::read(&damaged).unwrap(), b"{ broken");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

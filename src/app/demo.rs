@@ -139,7 +139,8 @@ pub fn prepare(real: &Settings) -> Settings {
     s.alarm_loop = false;
     s.volume = s.volume.min(0.3);
     s.keybinds = Default::default();
-    s.save();
+    // Only seeds the throwaway folder: if it fails the demo still runs on these settings in memory.
+    let _ = s.save();
     s
 }
 
@@ -222,7 +223,7 @@ impl App {
         day.blocks = 3;
         day.distractions = 1;
         self.stats.clean_streak = 4;
-        self.stats.save();
+        self.saved("stats.json", self.stats.save());
     }
 
     /// Run the steps that are due; called every frame while the demo plays.

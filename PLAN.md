@@ -10,6 +10,7 @@
 - Resize continuity correction `809dd58`: 116 independently passing tests; full `cargo build --profile fast -j 1` succeeded after owned smoke locks were released. Runtime linked artifact `lockin-resize-verified.exe` entered calibration ball path; individual screenshots do not prove absence of a brief compositor flash.
 - Final camera correction `a559169`: parent independently verified 118 passing tests and successful `cargo build --profile fast -j 1`. Runtime `target/fast/lockin.exe --diag --watch 1` with isolated data exited 0, selected Iriun Webcam, emitted five Absent readings. This proves device-ID enumeration/open/capture path, not gaze accuracy.
 - Device symbolic IDs now select cameras; legacy unique-name migration is conservative, ambiguous names require explicit selection. Generic background errors no longer end tours; tour completion cancels its clock. Real replug/multi-identical-camera hardware not exercised.
+- Persistence package (uncommitted): `settings.json`/`stats.json` that can't be opened, or can't be copied aside, are left untouched for that session (no auto-save over them). Copies use `<name>.unreadable-<secs>[-n]` with create-new and never overwrite earlier copies. Save failures show a "Couldn't save" card once per distinct failure. Startup load notes for tasks, settings and stats are shown together. Isolated before/after harness scenarios (locked file, failed copy, same-second copies) observed; 120 tests passed.
 
 ## In progress
 - No implementation controller active. Current verified executable: `target/fast/lockin.exe`. All changes committed locally on `wip/native-dashboard`; never pushed.
@@ -20,7 +21,7 @@
 3. Real-face Space/click activity progression remains physically unverified; selected Iriun currently outputs offline slate and user is away.
 4. Interrupted hover/drag and frame-perfect animation smoothness remain unverified. Deliberate blank-resize implementation removed, but snapshots establish endpoints only.
 5. M4/M5 physical freeze not exercised: Cua supports left/right/middle only. Mixed-DPI/negative-origin monitor acceptance remains unverified.
-6. Independent Codex low reviews completed (initial and post-fix). Remaining non-camera findings: optional phone-link HTTP replay risk and silent persistence failures; report explicitly, not covered by startup package.
+6. Independent Codex low reviews completed (initial and post-fix). Remaining non-camera finding: optional phone-link HTTP replay risk. Settings/stats persistence failures fixed in the uncommitted persistence package (see Done). Timer-strip overlap and popup layout/readability come next as a separate UI package.
 7. Deliver blunt technology-stack analysis with evidence versus alternatives, not unsupported RAM/speed superiority.
 
 ## Deferred
@@ -29,7 +30,7 @@
 ## Blocked
 - Smoke cleanup verified: only pre-existing user LockIn PID 25668 remains. Owned smoke processes and five temporary launch/cleanup scripts removed. No current executable-lock blocker.
 - Broader physical acceptance remains deferred for live face, M4/M5 driver support and mixed-DPI hardware. No full-calibration accuracy pass.
-- Blocking camera driver/model calls are not interruptible; UI escape is bounded, not worker/camera termination. Phone HTTP and persistence review risks remain unresolved, explicitly outside focused startup package.
+- Blocking camera driver/model calls are not interruptible; UI escape is bounded, not worker/camera termination. Phone HTTP review risk remains unresolved. A settings/stats write that fails at quit cannot be shown to the user.
 - Calibration storage still keyed by camera friendly name; identical-name devices can share calibration despite distinct capture IDs. Device list refresh is startup-only. These are explicit remaining limitations, not claimed fixed.
 
 ## Technology stack assessment
