@@ -15,6 +15,25 @@ use eframe::egui::{
 pub const PILL: egui::Vec2 = vec2(554.0, 60.0);
 /// Seconds an alert card takes to grow out of the folded ball.
 const EMERGE: f32 = 0.45;
+/// Alert card geometry: window width; the card's top edge to the meme or tag; the meme with
+/// its gap; the tag line; the penalty chips; the space the buttons and bottom edge take.
+const ALERT_W: f32 = 440.0;
+const ALERT_TOP: f32 = 20.0;
+const ALERT_MEME: f32 = 196.0;
+const ALERT_TAG: f32 = 22.0;
+const ALERT_CHIPS: f32 = 26.0;
+const ALERT_FOOT: f32 = 76.0;
+/// Width the alert's title and body wrap to: the card inset 4 px each side, 24 px padding.
+const ALERT_TEXT_W: f32 = ALERT_W - 8.0 - 48.0;
+
+/// Heights of an alert's title and body wrapped to the card.
+fn alert_text_heights(ctx: &egui::Context, line: &crate::copy::Line) -> (f32, f32) {
+    ctx.fonts_mut(|f| {
+        let t = f.layout(line.title.clone(), strong(20.0), theme::TEXT, ALERT_TEXT_W).size().y;
+        let b = f.layout(line.body.clone(), FontId::proportional(14.0), theme::MUTED, ALERT_TEXT_W).size().y;
+        (t, b)
+    })
+}
 
 fn ease_out(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
@@ -489,8 +508,14 @@ impl App {
     pub fn alert_window(&mut self, ctx: &egui::Context) {
         let Some(alert) = &self.alert else { return };
         let has_meme = alert.cat.is_some() || self.user_meme.is_some();
-        let size = vec2(440.0, if has_meme { 410.0 } else { 196.0 });
         let monitor = ctx.input_for(ViewportId::ROOT, |i| i.viewport().monitor_size).unwrap_or(vec2(1920.0, 1080.0));
+        // Tall enough for the whole title and body (a long note scrolls in `alert_ui` once the
+        // card would leave the screen), never shorter than the usual card.
+        let (th, bh) = alert_text_heights(ctx, &alert.line);
+        let chips = if alert.level == Level::Alarm { ALERT_CHIPS } else { 0.0 };
+        let meme = if has_meme { ALERT_MEME } else { 0.0 };
+        let need = ALERT_TOP + meme + ALERT_TAG + th + 2.0 + bh + 8.0 + chips + ALERT_FOOT;
+        let size = vec2(ALERT_W, need.max(if has_meme { 410.0 } else { 196.0 }).min((monitor.y - 84.0 - 48.0).max(196.0)));
         let level = alert.level;
         let mut at = pos2((monitor.x - size.x) / 2.0, 84.0);
         // Out of the folded ball: the window starts with its top centre on the ball and glides
@@ -576,10 +601,22 @@ impl App {
         let th = title.size().y;
         p.galley(pos2(rect.left() + 24.0, y), title, theme::TEXT);
         y += th + 2.0;
+        // The body keeps clear of the chips and buttons; taller than the room left, it scrolls.
+        let chips_h = if alert.level == Level::Alarm { ALERT_CHIPS } else { 0.0 };
+        let room = (rect.bottom() - (ALERT_FOOT - 4.0) - 8.0 - chips_h - y).max(20.0);
         let body = ctx.fonts_mut(|f| f.layout(alert.line.body.clone(), FontId::proportional(14.0), theme::MUTED, w));
         let bh = body.size().y;
-        p.galley(pos2(rect.left() + 24.0, y), body, theme::MUTED);
-        y += bh + 8.0;
+        if bh <= room {
+            p.galley(pos2(rect.left() + 24.0, y), body, theme::MUTED);
+        } else {
+            let area = Rect::from_min_size(pos2(rect.left() + 24.0, y), vec2(w + 12.0, room));
+            let mut b = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(egui::Layout::top_down(egui::Align::Min)));
+            egui::ScrollArea::vertical().id_salt("alert-body").auto_shrink([false; 2]).max_height(room).show(&mut b, |ui| {
+                ui.set_max_width(w);
+                ui.add(egui::Label::new(egui::RichText::new(alert.line.body.as_str()).size(14.0).color(theme::MUTED)).wrap());
+            });
+        }
+        y += bh.min(room) + 8.0;
         if alert.level == Level::Alarm {
             let mut chips = Vec::new();
             if alert.added_secs > 0 {

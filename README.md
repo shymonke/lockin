@@ -37,7 +37,10 @@ analysed in memory and never saved. The screen layer never captures pixels.
 - **Main window** (Ctrl+Alt+O, which also brings the timer bar back): fits the window without
   scrolling the page. On the right, today's tasks over the side ideas, full height, each list
   scrolling inside its own card under a fixed add row. On the left the session strip (clock, phase,
-  start / step-away / skip, today's numbers), your live camera at its own aspect ratio (nothing
+  start / step-away / skip, today's numbers): every part keeps its measured width, the numbers sit on
+  the right when everything fits on one row, move to a row of their own when it doesn't, and the
+  buttons drop under the clock in a very narrow window; nothing wraps or overlaps. Then your live
+  camera at its own aspect ratio (nothing
   cropped, rounded corners) with the tracking drawn over it — eye outlines, irises, a gaze arrow;
   Settings → Camera → "Show the full face mesh" adds the 478 mesh points (off by default) — its
   plain-language label ("Looking at your book", 87 %, or "Not sure: the picture is too unclear")
@@ -49,7 +52,14 @@ analysed in memory and never saved. The screen layer never captures pixels.
   Ctrl+Tab / Ctrl+Shift+Tab step through them, Tab moves between controls, Esc or Done goes back.
   The header has the camera picker, Feedback, GitHub, the tour and Settings. While the main window
   has the focus the timer bar stops floating over it (its dialogs stay readable) and is on top
-  again once you switch away. A short spotlight tour runs on first open and replays from the
+  again once you switch away. Calibrate, Check tracking and Feedback open as one kind of padded
+  dialog: title, a body that scrolls only when it is taller than the window, and the actions always
+  in view at the bottom right; Esc or a click outside closes it, except while a tour runs or
+  feedback is sending. Before a tour the dialog shows only three essentials (sit facing the camera,
+  follow the ball and its card, Space/Continue and Esc/Stop) plus the replacement warning, with the
+  rest under "More details"; each part's instructions appear on the card beside the ball. Alert
+  cards grow to fit their text and scroll a body too long for the screen above their buttons.
+  A short spotlight tour runs on first open and replays from the
   question mark. "Hide the camera picture" shows only the tracking lines (screen sharing). With the
   camera off the preview stops too and the camera is released (its light goes out).
 - **Alert cards**: warnings, alarms and questions with painted cats (scuba cat and friends) or your

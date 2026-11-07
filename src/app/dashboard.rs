@@ -219,6 +219,11 @@ fn pct(x: f32) -> String {
     format!("{}%", (x * 100.0).round().abs() as i32)
 }
 
+/// A Check tracking step reads well: it had looks and at least 70 % came out as expected.
+fn check_step_ok(s: &crate::vision::CheckStep) -> bool {
+    s.looks > 0 && s.right as f32 / s.looks as f32 >= 0.7
+}
+
 /// Open a web address in the default browser.
 pub fn open_url(url: &str) {
     use windows::core::HSTRING;
@@ -251,6 +256,96 @@ fn heat_cell(width: f32) -> f32 {
 /// The heatmap card's content height for `width`: the title row, the months and seven rows.
 fn heat_height(width: f32) -> f32 {
     28.0 + 6.0 + 14.0 + (heat_cell(width) + 3.0) * 7.0
+}
+
+/// Session strip geometry: card padding, one row's height and the gap between rows.
+const STRIP_PAD: f32 = 10.0;
+const STRIP_ROW: f32 = 44.0;
+const STRIP_ROW_GAP: f32 = 6.0;
+/// Gaps: clock to phase, between buttons, between groups on a row, between stat columns, and
+/// before the numbers when they share the clock's row.
+const CLOCK_GAP: f32 = 8.0;
+const BUTTON_GAP: f32 = 8.0;
+const GROUP_GAP: f32 = 14.0;
+const STAT_GAP: f32 = 20.0;
+const STATS_GAP: f32 = 28.0;
+/// The daily-goal bar under its value.
+const GOAL_BAR: f32 = 110.0;
+
+/// The session strip's text and the width each part needs (see `plan_strip`).
+struct StripParts {
+    clock: String,
+    clock_w: f32,
+    phase: String,
+    sub: String,
+    text_w: f32,
+    /// Start / pause, step away, skip.
+    buttons: [f32; 3],
+    goal_frac: f32,
+    /// Value and label, the daily goal first.
+    stats: Vec<(String, &'static str)>,
+    stat_w: Vec<f32>,
+}
+
+impl StripParts {
+    fn buttons_w(&self) -> f32 {
+        self.buttons.iter().sum::<f32>() + BUTTON_GAP * 2.0
+    }
+
+    fn plan(&self, width: f32) -> StripPlan {
+        plan_strip(width, self.clock_w + CLOCK_GAP + self.text_w, self.buttons_w(), &self.stat_w)
+    }
+
+    /// The strip card's height when it is `width` wide.
+    fn height(&self, width: f32) -> f32 {
+        strip_rows_height(self.plan(width - 2.0 * STRIP_PAD).rows)
+    }
+}
+
+/// Where each part of the session strip sits: (row, x from the left).
+#[derive(Debug, PartialEq)]
+struct StripPlan {
+    rows: usize,
+    clock: (usize, f32),
+    buttons: (usize, f32),
+    stats: Vec<(usize, f32)>,
+}
+
+/// Lays the strip out in `width`: the clock group and buttons on the left with the numbers
+/// right-aligned when all fit on one row; otherwise the numbers start a row of their own
+/// (wrapping by column), and the buttons drop under the clock when even those two don't fit.
+fn plan_strip(width: f32, clock: f32, buttons: f32, stats: &[f32]) -> StripPlan {
+    let stats_w = stats.iter().sum::<f32>() + STAT_GAP * stats.len().saturating_sub(1) as f32;
+    if clock + GROUP_GAP + buttons + STATS_GAP + stats_w <= width {
+        let mut x = width - stats_w;
+        let stats = stats
+            .iter()
+            .map(|w| {
+                let at = (0, x);
+                x += w + STAT_GAP;
+                at
+            })
+            .collect();
+        return StripPlan { rows: 1, clock: (0, 0.0), buttons: (0, clock + GROUP_GAP), stats };
+    }
+    let buttons = if clock + GROUP_GAP + buttons <= width { (0, clock + GROUP_GAP) } else { (1, 0.0) };
+    let mut row = buttons.0 + 1;
+    let mut x = 0.0;
+    let mut placed = Vec::new();
+    for &w in stats {
+        if x > 0.0 && x + w > width {
+            row += 1;
+            x = 0.0;
+        }
+        placed.push((row, x));
+        x += w + STAT_GAP;
+    }
+    StripPlan { rows: row + 1, clock: (0, 0.0), buttons, stats: placed }
+}
+
+/// The strip card's height for `rows` rows.
+fn strip_rows_height(rows: usize) -> f32 {
+    2.0 * STRIP_PAD + rows as f32 * STRIP_ROW + rows.saturating_sub(1) as f32 * STRIP_ROW_GAP
 }
 
 /// The small drawn marks on list buttons (the UI fonts lack ✓ and friends).
@@ -347,6 +442,80 @@ fn primary(text: &str) -> egui::Button<'_> {
 
 fn secondary(text: &str) -> egui::Button<'_> {
     egui::Button::new(RichText::new(text).size(14.0).color(theme::TEXT)).fill(theme::RAISED).min_size(vec2(0.0, 34.0))
+}
+
+/// Dialogs: padding inside, the widest they grow, the space kept clear around them in the
+/// window, and the height their title and footer take outside the scrolling body.
+const DIALOG_PAD: f32 = 24.0;
+const DIALOG_W: f32 = 540.0;
+const DIALOG_MARGIN: f32 = 24.0;
+const DIALOG_CHROME: f32 = 136.0;
+
+/// A dialog's content width in a window `window` wide.
+fn dialog_width(window: f32) -> f32 {
+    DIALOG_W.min(window - 2.0 * (DIALOG_MARGIN + DIALOG_PAD)).max(160.0)
+}
+
+/// The tallest a dialog's body gets before it scrolls in a window `window` tall: the title and
+/// the footer stay in view whatever the body holds.
+fn dialog_body_max(window: f32) -> f32 {
+    (window - 2.0 * (DIALOG_MARGIN + DIALOG_PAD) - DIALOG_CHROME).max(72.0)
+}
+
+fn dialog_frame() -> egui::Frame {
+    let shadow = egui::Shadow { offset: [0, 10], blur: 28, spread: 0, color: Color32::from_black_alpha(110) };
+    egui::Frame::new().fill(theme::SURFACE).stroke(Stroke::new(1.0, theme::LINE)).corner_radius(CornerRadius::same(16)).inner_margin(Margin::same(DIALOG_PAD as i8)).shadow(shadow)
+}
+
+fn dialog_title(ui: &mut Ui, text: &str) {
+    ui.add(egui::Label::new(RichText::new(text).font(strong(20.0)).color(theme::TEXT)).wrap());
+    ui.add_space(10.0);
+}
+
+/// The dialog's body: wraps to the dialog's width and scrolls only when taller than the window
+/// allows (`dialog_body_max`), keeping clear of the scroll bar.
+fn dialog_body<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let max = dialog_body_max(ui.ctx().content_rect().height());
+    egui::ScrollArea::vertical()
+        .id_salt("dialog-body")
+        .max_height(max)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.set_max_width(ui.available_width() - 12.0);
+            ui.spacing_mut().item_spacing.y = 8.0;
+            add(ui)
+        })
+        .inner
+}
+
+/// The dialog's actions, right-aligned and always under the body: add the primary one first
+/// (it lands rightmost), then the rest; they wrap onto another row when the window is narrow.
+fn dialog_footer(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    ui.add_space(18.0);
+    // Top-aligned: centred, the row would sit in the middle of all the height left on screen.
+    ui.with_layout(Layout::right_to_left(Align::Min).with_main_wrap(true), |ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+        add(ui);
+    });
+}
+
+/// A paragraph in a dialog body: wraps, never overflows.
+fn para(ui: &mut Ui, text: &str, color: Color32) {
+    ui.add(egui::Label::new(RichText::new(text).size(14.0).color(color)).wrap());
+}
+
+/// A small heading inside a dialog body, with more room above it than below.
+fn dialog_heading(ui: &mut Ui, text: &str) {
+    ui.add_space(6.0);
+    ui.label(RichText::new(text).font(strong(14.5)).color(theme::TEXT));
+}
+
+/// A list item in a dialog body; wrapped lines hang clear of the bullet.
+fn bullet(ui: &mut Ui, text: &str, size: f32, color: Color32) {
+    ui.horizontal_top(|ui| {
+        ui.label(RichText::new("•").size(size).color(color));
+        ui.add(egui::Label::new(RichText::new(text).size(size).color(color)).wrap());
+    });
 }
 
 fn icon_btn(ui: &mut Ui, glyph: char, tip: &str, on: bool) -> egui::Response {
@@ -690,9 +859,9 @@ impl App {
             let right_w = (r.width() * 0.42).clamp(360.0, 560.0);
             let left = Rect::from_min_max(r.min, pos2(r.right() - right_w - gap, r.bottom()));
             let right = Rect::from_min_max(pos2(r.right() - right_w, r.top()), r.max);
-            let one_row = left.width() >= 900.0;
-            let strip = Rect::from_min_size(left.min, vec2(left.width(), if one_row { 64.0 } else { 108.0 }));
-            self.session_strip(ui, strip, one_row);
+            let parts = self.strip_parts(ui);
+            let strip = Rect::from_min_size(left.min, vec2(left.width(), parts.height(left.width())));
+            self.session_strip(ui, strip, &parts);
             let heat_h = heat_height(left.width() - 28.0) + 28.0;
             let cam = Rect::from_min_max(pos2(left.left(), strip.bottom() + gap), pos2(left.right(), left.bottom() - heat_h - gap));
             self.stage_card(ui, cam);
@@ -704,14 +873,15 @@ impl App {
             let mut c = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(Layout::top_down(Align::Min)));
             egui::ScrollArea::vertical().id_salt("dash-stack").auto_shrink([false; 2]).show(&mut c, |ui| {
                 let w = ui.available_width();
-                for (kind, h) in [(4, 108.0), (1, 300.0), (2, 240.0), (0, 300.0), (3, heat_height(w - 28.0) + 28.0)] {
+                let parts = self.strip_parts(ui);
+                for (kind, h) in [(4, parts.height(w)), (1, 300.0), (2, 240.0), (0, 300.0), (3, heat_height(w - 28.0) + 28.0)] {
                     let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
                     match kind {
                         0 => self.stage_card(ui, rect),
                         1 => self.tasks_card(ui, rect),
                         2 => self.ideas_card(ui, rect),
                         3 => self.history_card(ui, rect),
-                        _ => self.session_strip(ui, rect, false),
+                        _ => self.session_strip(ui, rect, &parts),
                     }
                     ui.add_space(gap);
                 }
@@ -937,20 +1107,15 @@ impl App {
 
     // ------------------------------------------------------------ session
 
-    /// The clock, the phase, start / step away / skip, and today's numbers in one strip (two
-    /// rows when narrow).
-    fn session_strip(&mut self, ui: &mut Ui, rect: Rect, wide: bool) {
+    /// The strip's parts, measured: the clock and phase, the three buttons, today's numbers.
+    fn strip_parts(&mut self, ui: &Ui) -> StripParts {
         use crate::pomodoro::Phase;
-        self.target("session", rect);
-        let mut c = card_ui(ui, rect, 10.0);
-        let inner = c.max_rect();
-        let row_h = if wide { inner.height() } else { (inner.height() - 6.0) / 2.0 };
-        let first = Rect::from_min_size(inner.min, vec2(inner.width(), row_h));
-        let mut row = c.new_child(egui::UiBuilder::new().max_rect(first).layout(Layout::left_to_right(Align::Center)));
+        let width = |s: &str, font: FontId| ui.ctx().fonts_mut(|f| f.layout_no_wrap(s.to_owned(), font, theme::TEXT).size().x);
         let focus = self.pomo.phase == Phase::Focus;
-        let color = if self.pomo.distracted_hold { theme::CAUTION } else { theme::TEXT };
-        row.label(RichText::new(mmss(self.pomo.remaining)).font(theme::display(34.0)).color(color));
-        row.add_space(6.0);
+        let clock = mmss(self.pomo.remaining);
+        // Reserve the widest digit for every digit, so the phase beside the clock never jitters.
+        let digit = (0..10).map(|d| width(&d.to_string(), theme::display(34.0))).fold(0.0, f32::max);
+        let clock_w = clock.chars().map(|ch| if ch.is_ascii_digit() { digit } else { width(&ch.to_string(), theme::display(34.0)) }).sum::<f32>().ceil();
         let phase = match self.pomo.brb {
             Some(left) if left >= 0.0 => format!("Away, back in {}", mmss(left)),
             Some(left) => format!("Away {} too long", mmss(-left)),
@@ -967,12 +1132,67 @@ impl App {
                 sub.push_str(&format!(" · +{} penalty", mins(self.pomo.block_added_secs as u64)));
             }
         }
-        row.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            ui.label(RichText::new(phase).size(14.0).color(theme::TEXT));
-            ui.label(RichText::new(sub).size(12.0).color(theme::MUTED));
-        });
-        row.add_space(10.0);
+        let text_w = width(&phase, FontId::proportional(14.0)).max(width(&sub, FontId::proportional(12.0))).ceil();
+        // Buttons keep the width of their longest label, so pressing one never reflows the strip.
+        let pad = 2.0 * ui.spacing().button_padding.x;
+        let start_w = ["Start focus", "Start break", "Resume", "Pause"].iter().map(|t| width(t, strong(14.0))).fold(0.0, f32::max) + pad;
+        let away_w = ["Step away", "I'm back"].iter().map(|t| width(t, FontId::proportional(14.0))).fold(0.0, f32::max) + pad;
+        let skip_w = width("Skip", FontId::proportional(14.0)) + pad;
+        let goal = self.s.daily_goal_min;
+        let score = self.stats.score(goal);
+        let (focus_secs, distractions) = {
+            let day = self.stats.today();
+            (day.focus_secs, day.distractions)
+        };
+        let value = |v: &str| width(v, strong(16.0));
+        let label = |k: &str| width(k, FontId::proportional(11.5));
+        let mut stats = vec![(format!("{} of {}", mins(focus_secs), mins(goal as u64 * 60)), "focused today")];
+        stats.push((score.to_string(), "score"));
+        stats.push((self.stats.clean_streak.to_string(), "clean in a row"));
+        stats.push((distractions.to_string(), "distractions"));
+        let stat_w = stats.iter().enumerate().map(|(i, (v, k))| value(v).max(label(k)).max(if i == 0 { GOAL_BAR } else { 0.0 }).ceil()).collect();
+        StripParts {
+            clock,
+            clock_w,
+            phase,
+            sub,
+            text_w,
+            buttons: [start_w.ceil(), away_w.ceil(), skip_w.ceil()],
+            goal_frac: (focus_secs as f32 / 60.0 / goal.max(1) as f32).min(1.0),
+            stats,
+            stat_w,
+        }
+    }
+
+    /// The clock, the phase, start / step away / skip, and today's numbers. One row when they
+    /// fit; narrower, the numbers move under the clock, then the buttons too (`plan_strip`).
+    /// Every part keeps its measured width, so nothing squeezes another into wrapping.
+    fn session_strip(&mut self, ui: &mut Ui, rect: Rect, parts: &StripParts) {
+        use crate::pomodoro::Phase;
+        self.target("session", rect);
+        let mut c = card_ui(ui, rect, STRIP_PAD);
+        let inner = c.max_rect();
+        let plan = parts.plan(inner.width());
+        let at = |(row, x): (usize, f32), w: f32| {
+            let top = inner.top() + row as f32 * (STRIP_ROW + STRIP_ROW_GAP);
+            Rect::from_min_size(pos2(inner.left() + x, top), vec2(w, STRIP_ROW)).intersect(inner)
+        };
+        let p = c.painter().clone();
+        let color = if self.pomo.distracted_hold { theme::CAUTION } else { theme::TEXT };
+        let clock = at(plan.clock, parts.clock_w + CLOCK_GAP + parts.text_w);
+        let mid = clock.center().y;
+        p.text(pos2(clock.left(), mid), Align2::LEFT_CENTER, &parts.clock, theme::display(34.0), color);
+        let tx = clock.left() + parts.clock_w + CLOCK_GAP;
+        if parts.sub.is_empty() {
+            p.text(pos2(tx, mid), Align2::LEFT_CENTER, &parts.phase, FontId::proportional(14.0), theme::TEXT);
+        } else {
+            p.text(pos2(tx, mid - 8.0), Align2::LEFT_CENTER, &parts.phase, FontId::proportional(14.0), theme::TEXT);
+            p.text(pos2(tx, mid + 9.0), Align2::LEFT_CENTER, &parts.sub, FontId::proportional(12.0), theme::MUTED);
+        }
+
+        let focus = self.pomo.phase == Phase::Focus;
+        let mut row = c.new_child(egui::UiBuilder::new().max_rect(at(plan.buttons, parts.buttons_w())).layout(Layout::left_to_right(Align::Center)));
+        row.spacing_mut().item_spacing.x = BUTTON_GAP;
         let start = if self.pomo.running {
             "Pause"
         } else if self.pomo.started {
@@ -983,52 +1203,40 @@ impl App {
             "Start break"
         };
         let keys = self.s.keybinds.hint(Hotkey::StartPause);
-        if row.add(primary(start)).on_hover_text(format!("Start or pause{keys}")).clicked() {
+        if row.add(primary(start).min_size(vec2(parts.buttons[0], 34.0))).on_hover_text(format!("Start or pause{keys}")).clicked() {
             self.toggle_timer();
         }
         let back = self.pomo.brb.is_some() || self.alarm_active();
         let can = back || (self.pomo.running && focus);
         let brb_keys = self.s.keybinds.hint(Hotkey::Brb);
         let tip = if back { format!("Back to work{brb_keys}") } else { format!("Pause for {:.1} min without alarms{brb_keys}", self.s.brb_secs as f32 / 60.0) };
-        let b = row.add_enabled(can, secondary(if back { "I'm back" } else { "Step away" })).on_hover_text(tip).on_disabled_hover_text("Step away works during a running focus block");
+        let b = row
+            .add_enabled(can, secondary(if back { "I'm back" } else { "Step away" }).min_size(vec2(parts.buttons[1], 34.0)))
+            .on_hover_text(tip)
+            .on_disabled_hover_text("Step away works during a running focus block");
         self.target("brb", b.rect);
         if b.clicked() {
             self.brb_or_back();
         }
-        if row.add(secondary("Skip")).on_hover_text("Skip to the next phase").clicked() {
+        if row.add(secondary("Skip").min_size(vec2(parts.buttons[2], 34.0))).on_hover_text("Skip to the next phase").clicked() {
             self.skip_phase();
         }
-        // Today's numbers: on the right of the one row, or the second row.
-        let stats = if wide {
-            Rect::from_min_max(pos2(row.min_rect().right() + 16.0, inner.top()), inner.max)
-        } else {
-            Rect::from_min_max(pos2(inner.left(), first.bottom() + 6.0), inner.max)
-        };
-        let goal = self.s.daily_goal_min;
-        let score = self.stats.score(goal);
-        let day = self.stats.today().clone();
-        let clean = self.stats.clean_streak;
-        let mut s = c.new_child(egui::UiBuilder::new().max_rect(stats).layout(Layout::right_to_left(Align::Center)));
-        s.spacing_mut().item_spacing.x = 18.0;
-        let stat = |ui: &mut Ui, v: String, k: &str| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.label(RichText::new(v).font(strong(16.0)));
-                ui.label(RichText::new(k).size(11.5).color(theme::MUTED));
-            });
-        };
-        stat(&mut s, day.distractions.to_string(), "distractions");
-        stat(&mut s, clean.to_string(), "clean in a row");
-        stat(&mut s, score.to_string(), "score");
-        s.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.label(RichText::new(format!("{} of {}", mins(day.focus_secs), mins(goal as u64 * 60))).font(strong(16.0)));
-            let (bar, _) = ui.allocate_exact_size(vec2(110.0, 4.0), Sense::hover());
-            ui.painter().rect_filled(bar, CornerRadius::same(2), theme::RAISED);
-            let k = (day.focus_secs as f32 / 60.0 / goal.max(1) as f32).min(1.0);
-            ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * k, bar.height())), CornerRadius::same(2), theme::FOCUS);
-            ui.label(RichText::new("focused today").size(11.5).color(theme::MUTED));
-        });
+
+        // Today's numbers, each in its own measured column: value over its label.
+        for (i, (((v, k), w), spot)) in parts.stats.iter().zip(&parts.stat_w).zip(&plan.stats).enumerate() {
+            let r = at(*spot, *w);
+            let mid = r.center().y;
+            if i == 0 {
+                p.text(pos2(r.left(), mid - 11.0), Align2::LEFT_CENTER, v, strong(16.0), theme::TEXT);
+                let bar = Rect::from_min_size(pos2(r.left(), mid + 1.0), vec2(GOAL_BAR, 4.0));
+                p.rect_filled(bar, CornerRadius::same(2), theme::RAISED);
+                p.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * parts.goal_frac, bar.height())), CornerRadius::same(2), theme::FOCUS);
+                p.text(pos2(r.left(), mid + 14.0), Align2::LEFT_CENTER, *k, FontId::proportional(11.5), theme::MUTED);
+            } else {
+                p.text(pos2(r.left(), mid - 8.0), Align2::LEFT_CENTER, v, strong(16.0), theme::TEXT);
+                p.text(pos2(r.left(), mid + 11.0), Align2::LEFT_CENTER, *k, FontId::proportional(11.5), theme::MUTED);
+            }
+        }
     }
 
     /// Today's tasks: the add row fixed on top, the list (and what's done today) scrolling below.
@@ -1783,11 +1991,14 @@ impl App {
 
     // ------------------------------------------------------------ modals
 
+    /// The dashboard's dialogs share one frame: padded, no wider than `DIALOG_W` and never taller
+    /// than the window (`dialog_body` scrolls a long body; the title and actions stay in view).
+    /// Esc or a click outside closes one, except while a tour runs or feedback is sending.
     fn modals(&mut self, ctx: &egui::Context) {
         let Some(m) = self.dash.modal else { return };
         let mut close = false;
-        let r = egui::Modal::new(Id::unique(("dash-modal", m as u8))).show(ctx, |ui| {
-            ui.set_width(520.0_f32.min(ctx.content_rect().width() - 60.0));
+        let r = egui::Modal::new(Id::unique(("dash-modal", m as u8))).frame(dialog_frame()).show(ctx, |ui| {
+            ui.set_width(dialog_width(ctx.content_rect().width()));
             match m {
                 Modal::Calibrate => self.cal_modal(ui, &mut close),
                 Modal::Check => self.check_modal(ui, &mut close),
@@ -1799,72 +2010,82 @@ impl App {
         }
     }
 
-    fn tour_steps(ui: &mut Ui) {
-        for (i, t) in [
-            "Follow the ball to the centre, edges and corners with your eyes, head still. Then tip your head down and up, and turn it left and right, eyes still on the ball.",
-            "At the low chime, read your book, then look at the bottom of the page; the next time, look to your left past the screen, then to your right. A rising chime calls you back to the ball each time.",
-            "The ball then asks you to lean back as you do to think: follow it again, read your book and look left and right once more.",
-            "Sitting as usual, a short check: follow the ball to four new spots, read your book and look away once. LockIn scores itself on these and only saves a calibration that reads them well.",
-        ]
-        .iter()
-        .enumerate()
-        {
-            ui.horizontal_top(|ui| {
-                ui.label(RichText::new(format!("{}.", i + 1)).font(strong(14.0)));
-                ui.add(egui::Label::new(RichText::new(*t).size(14.0)).wrap());
-            });
+    /// What to do before starting a tour: three short essentials, the rest behind "More details".
+    /// Each part's own instructions are on the card beside the ball when it starts. Check
+    /// tracking runs the same tour, but its last part is scored rather than deciding what is saved.
+    fn tour_intro(ui: &mut Ui, kind: TourKind) {
+        for t in [
+            "Sit where you usually study, facing the camera, with light in front of you.",
+            "Follow the ball and do what the card beside it says.",
+            "Space or Continue moves on. Esc or Stop ends the tour.",
+        ] {
+            bullet(ui, t, 14.0, theme::TEXT);
         }
-        help(ui, "Each part waits for you: read the card beside the ball, then press Space or click Continue (Esc or Stop ends the tour). Sit where you usually study, with light in front of you rather than behind. Steps whose looks come out too dark, too small or too unsteady say so in the result.");
+        let last = if matches!(kind, TourKind::Calibrate) {
+            "Last, sitting as usual, a short check: four new spots, your book, one look away. Only a calibration that reads these well is saved."
+        } else {
+            "Last, sitting as usual, a short check: four new spots, your book, one look away, scored like every other step."
+        };
+        egui::CollapsingHeader::new(RichText::new("More details").size(13.5).color(theme::MUTED)).id_salt("tour-details").default_open(false).show(ui, |ui| {
+            for t in [
+                "The ball visits the centre, edges and corners; then you tip and turn your head, eyes still on it.",
+                "At the low chime read your book, then the bottom of the page; later look left and right past the screen. A rising chime calls you back.",
+                "Then the same again leaning back, as you do to think.",
+                last,
+                "It starts once the camera sees both your eyes clearly; if it can't, it stops by itself and says why.",
+                "Steps that come out too dark, too small or too unsteady say so in the result.",
+            ] {
+                bullet(ui, t, 13.0, theme::MUTED);
+            }
+        });
     }
 
     fn cal_modal(&mut self, ui: &mut Ui, close: &mut bool) {
         let finished = self.dash.cal_from.is_some_and(|from| self.cal_done != from);
         let running = self.dash.cal_from.is_some() && !finished;
-        if finished {
-            match &self.cal_result {
-                Some(Err(e)) => {
-                    ui.label(RichText::new("Calibration stopped").font(strong(20.0)));
-                    ui.add(egui::Label::new(RichText::new(e).size(14.0)).wrap());
-                }
-                Some(Ok((saved, note, score))) => {
-                    ui.label(RichText::new("Calibrated").font(strong(20.0)));
-                    ui.label(format!("Saved for this camera: {}.", saved.join(" and ")));
-                    if let Some(s) = score {
-                        let mut t = format!("The check read {} right", pct(s.score));
-                        if let Some(e) = s.screen_error {
-                            t.push_str(&format!(", the check spots landing within {} of the screen of the ball", pct(e)));
+        let title = match (&self.cal_result, finished, running) {
+            (Some(Err(_)), true, _) => "Calibration stopped",
+            (Some(Ok(_)), true, _) => "Calibrated",
+            (_, _, true) => "Calibrating",
+            _ => "Calibrate",
+        };
+        dialog_title(ui, title);
+        dialog_body(ui, |ui| {
+            if finished {
+                match &self.cal_result {
+                    Some(Err(e)) => para(ui, e, theme::TEXT),
+                    Some(Ok((saved, note, score))) => {
+                        para(ui, &format!("Saved for this camera: {}.", saved.join(" and ")), theme::TEXT);
+                        if let Some(s) = score {
+                            let mut t = format!("The check read {} right", pct(s.score));
+                            if let Some(e) = s.screen_error {
+                                t.push_str(&format!(", the check spots landing within {} of the screen of the ball", pct(e)));
+                            }
+                            if s.unsure > 0.05 {
+                                t.push_str(&format!("; {} of its looks couldn't be judged (blinks, small eyes, unclear picture)", pct(s.unsure)));
+                            }
+                            t.push('.');
+                            if !s.weakest.is_empty() && s.weakest_score < 1.0 {
+                                t.push_str(&format!(" Weakest: {} ({}).", s.weakest.trim_start_matches("Check: ").to_lowercase(), pct(s.weakest_score)));
+                            }
+                            para(ui, &t, theme::TEXT);
                         }
-                        if s.unsure > 0.05 {
-                            t.push_str(&format!("; {} of its looks couldn't be judged (blinks, small eyes, unclear picture)", pct(s.unsure)));
+                        if let Some(n) = note {
+                            para(ui, n, theme::MUTED);
                         }
-                        t.push('.');
-                        if !s.weakest.is_empty() && s.weakest_score < 1.0 {
-                            t.push_str(&format!(" Weakest: {} ({}).", s.weakest.trim_start_matches("Check: ").to_lowercase(), pct(s.weakest_score)));
-                        }
-                        ui.add(egui::Label::new(t).wrap());
+                        para(ui, "For more detail, Check tracking runs the whole tour without saving and scores every step.", theme::MUTED);
                     }
-                    if let Some(n) = note {
-                        help(ui, n);
-                    }
-                    ui.label("For more detail, Check tracking runs the whole tour without saving and scores every step.");
+                    None => {}
                 }
-                None => {}
+            } else if running {
+                para(ui, "Watch for the ball. Esc or Stop on the card beside it ends the tour.", theme::TEXT);
+            } else {
+                para(ui, "About 90 seconds of looking. This window steps aside and the timer bar turns into a ball.", theme::TEXT);
+                para(ui, "This replaces the positions saved for this camera.", theme::CAUTION);
+                Self::tour_intro(ui, TourKind::Calibrate);
             }
-        } else if running {
-            ui.label(RichText::new("Calibrating").font(strong(20.0)));
-            ui.label("Watch for the ball…");
-        } else {
-            ui.label(RichText::new("Calibrate").font(strong(20.0)));
-            ui.add(egui::Label::new("Teach LockIn your screen, your book and looking away, sitting up and leaning back, then check it. About 90 seconds of looking, plus the time you take to read each part: this window steps aside and the timer bar turns into a ball.").wrap());
-            ui.add_space(6.0);
-            Self::tour_steps(ui);
-            help(ui, "This replaces the positions saved for this camera.");
-        }
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            if ui.add_enabled(!running, secondary("Close")).clicked() {
-                *close = true;
-            }
+        });
+        dialog_footer(ui, |ui| {
             let ok = matches!(self.cal_result, Some(Ok(_)));
             let label = if finished && ok { "Check tracking" } else if finished { "Try again" } else { "Start" };
             if ui.add_enabled(!running, primary(label)).clicked() {
@@ -1875,92 +2096,55 @@ impl App {
                     self.dash.cal_from = Some(self.cal_done);
                 }
             }
+            if ui.add_enabled(!running, secondary("Close")).clicked() {
+                *close = true;
+            }
         });
     }
 
     fn check_modal(&mut self, ui: &mut Ui, close: &mut bool) {
         let finished = self.dash.check_from.is_some_and(|from| self.check_done != from);
         let running = self.dash.check_from.is_some() && !finished;
-        if finished {
-            // Lent out for the frame rather than copied.
-            if let Some(check) = self.check.take() {
-                self.check_report(ui, &check.0, check.1.as_deref());
-                self.check = Some(check);
+        let title = match &self.check {
+            Some((_, Some(_))) if finished => "Check tracking stopped",
+            Some((steps, None)) if finished && steps.iter().all(check_step_ok) => "Tracking looks good",
+            Some(_) if finished => "Some looks read wrong",
+            _ => "Check tracking",
+        };
+        dialog_title(ui, title);
+        dialog_body(ui, |ui| {
+            if finished {
+                // Lent out for the frame rather than copied.
+                if let Some(check) = self.check.take() {
+                    self.check_report(ui, &check.0, check.1.as_deref());
+                    self.check = Some(check);
+                }
+            } else if running {
+                para(ui, "Watch for the ball. Esc or Stop on the card beside it ends the tour.", theme::TEXT);
+            } else {
+                para(ui, "The calibration tour again, every look scored as a live check would judge it. About 90 seconds of looking.", theme::TEXT);
+                para(ui, "Nothing is saved or changed.", theme::FOCUS);
+                Self::tour_intro(ui, TourKind::Check);
             }
-        } else if running {
-            ui.label(RichText::new("Check tracking").font(strong(20.0)));
-            ui.label("Watch for the ball…");
-        } else {
-            ui.label(RichText::new("Check tracking").font(strong(20.0)));
-            ui.add(egui::Label::new("The calibration tour again, about 90 seconds, with every look judged exactly as a live check would and scored step by step.").wrap());
-            ui.add_space(6.0);
-            Self::tour_steps(ui);
-            help(ui, "Nothing is saved or changed.");
-        }
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            if ui.add_enabled(!running, secondary("Close")).clicked() {
-                *close = true;
-            }
+        });
+        dialog_footer(ui, |ui| {
             if !finished && ui.add_enabled(!running, primary("Start")).clicked() && self.start_tour(TourKind::Check) {
                 self.dash.check_from = Some(self.check_done);
+            }
+            if ui.add_enabled(!running, secondary("Close")).clicked() {
+                *close = true;
             }
         });
     }
 
     fn check_report(&mut self, ui: &mut Ui, steps: &[crate::vision::CheckStep], error: Option<&str>) {
         if let Some(e) = error {
-            ui.label(RichText::new("Check tracking stopped").font(strong(20.0)));
-            ui.add(egui::Label::new(e).wrap());
+            para(ui, e, theme::TEXT);
             return;
         }
         let share = |s: &crate::vision::CheckStep| if s.looks > 0 { s.right as f32 / s.looks as f32 } else { 0.0 };
-        let ok = |s: &crate::vision::CheckStep| s.looks > 0 && share(s) >= 0.7;
+        let ok = check_step_ok;
         let failed: Vec<&crate::vision::CheckStep> = steps.iter().filter(|s| !ok(s)).collect();
-        ui.label(RichText::new(if failed.is_empty() { "Tracking looks good" } else { "Some looks read wrong" }).font(strong(20.0)));
-        egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-            for s in steps {
-                let why = if s.looks == 0 {
-                    "no looks".to_string()
-                } else {
-                    let mut parts = Vec::new();
-                    if s.away > 0 {
-                        parts.push(format!("{} away", s.away));
-                    }
-                    if s.other > 0 {
-                        let other = match s.expect {
-                            "screen" => "book",
-                            "book" => "screen",
-                            _ => "screen or book",
-                        };
-                        parts.push(format!("{} as {other}", s.other));
-                    }
-                    if s.unsure > 0 {
-                        parts.push(format!("{} not judged", s.unsure));
-                    }
-                    if s.absent > 0 {
-                        parts.push(format!("{} no face", s.absent));
-                    }
-                    parts.join(", ")
-                };
-                ui.horizontal(|ui| {
-                    ui.add_sized([170.0, 18.0], egui::Label::new(RichText::new(s.name).size(13.0)).truncate());
-                    let (bar, _) = ui.allocate_exact_size(vec2(120.0, 8.0), Sense::hover());
-                    ui.painter().rect_filled(bar, CornerRadius::same(4), theme::RAISED);
-                    let tone = if ok(s) { theme::FOCUS } else { theme::CAUTION };
-                    ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * share(s), bar.height())), CornerRadius::same(4), tone);
-                    ui.label(RichText::new(format!("{}/{}", s.right, s.looks)).size(13.0));
-                });
-                let mut detail = format!("{} · eyes {:.0} px", if ok(s) { format!("read as {}", s.expect) } else { why }, s.eye_px);
-                if let Some(p) = s.position {
-                    detail.push_str(&format!(" · {p}"));
-                }
-                if let Some(a) = &s.advice {
-                    detail.push_str(&format!(" · {a}"));
-                }
-                help(ui, &detail);
-            }
-        });
         let lean = |s: &&crate::vision::CheckStep| s.name.starts_with("Leaning back");
         let mut advice = Vec::new();
         if self.s.camera_calibrations(&self.camera_name()).is_empty() {
@@ -1988,9 +2172,51 @@ impl App {
                 advice.push("Many looks couldn't be judged (blinks, eyes too small or an unclear picture); LockIn keeps the last label for those rather than guessing.".into());
             }
         }
-        ui.add_space(6.0);
         for a in advice {
-            ui.add(egui::Label::new(RichText::new(format!("• {a}")).size(13.5)).wrap());
+            bullet(ui, &a, 14.0, theme::TEXT);
+        }
+        dialog_heading(ui, "Step by step");
+        let name_w = (ui.available_width() - 200.0).clamp(120.0, 240.0);
+        for s in steps {
+            let why = if s.looks == 0 {
+                "no looks".to_string()
+            } else {
+                let mut parts = Vec::new();
+                if s.away > 0 {
+                    parts.push(format!("{} away", s.away));
+                }
+                if s.other > 0 {
+                    let other = match s.expect {
+                        "screen" => "book",
+                        "book" => "screen",
+                        _ => "screen or book",
+                    };
+                    parts.push(format!("{} as {other}", s.other));
+                }
+                if s.unsure > 0 {
+                    parts.push(format!("{} not judged", s.unsure));
+                }
+                if s.absent > 0 {
+                    parts.push(format!("{} no face", s.absent));
+                }
+                parts.join(", ")
+            };
+            ui.horizontal(|ui| {
+                ui.add_sized([name_w, 18.0], egui::Label::new(RichText::new(s.name).size(13.0)).truncate());
+                let (bar, _) = ui.allocate_exact_size(vec2(120.0, 8.0), Sense::hover());
+                ui.painter().rect_filled(bar, CornerRadius::same(4), theme::RAISED);
+                let tone = if ok(s) { theme::FOCUS } else { theme::CAUTION };
+                ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * share(s), bar.height())), CornerRadius::same(4), tone);
+                ui.label(RichText::new(format!("{}/{}", s.right, s.looks)).size(13.0));
+            });
+            let mut detail = format!("{} · eyes {:.0} px", if ok(s) { format!("read as {}", s.expect) } else { why }, s.eye_px);
+            if let Some(p) = s.position {
+                detail.push_str(&format!(" · {p}"));
+            }
+            if let Some(a) = &s.advice {
+                detail.push_str(&format!(" · {a}"));
+            }
+            help(ui, &detail);
         }
     }
 
@@ -2014,40 +2240,41 @@ impl App {
             }
         }
         let configured = crate::feedback::configured();
-        ui.label(RichText::new("Send feedback").font(strong(20.0)));
-        if configured {
-            ui.add(egui::Label::new("A bug, an idea, something that annoyed you. Sent with the LockIn version and your contact, if you add one.").wrap());
-        } else {
-            ui.add(egui::Label::new("A bug, an idea, something that annoyed you. Open it as a GitHub issue, or copy it with the app's details to send another way.").wrap());
-        }
-        ui.add_space(6.0);
-        ui.add(egui::TextEdit::multiline(&mut self.dash.fb_message).hint_text("What happened, or what would make LockIn better?").char_limit(crate::feedback::MAX_LEN).desired_rows(6).desired_width(f32::INFINITY));
-        if configured {
-            ui.add(egui::TextEdit::singleline(&mut self.dash.fb_contact).hint_text("Discord or email, if you want a reply (optional)").char_limit(200).desired_width(f32::INFINITY));
-        }
-        if let Some(e) = &self.dash.fb_error {
-            ui.label(RichText::new(e).color(theme::ALERT));
-        }
-        ui.add_space(8.0);
+        dialog_title(ui, "Send feedback");
+        dialog_body(ui, |ui| {
+            if configured {
+                para(ui, "A bug, an idea, something that annoyed you. Sent with the LockIn version and your contact, if you add one.", theme::TEXT);
+            } else {
+                para(ui, "A bug, an idea, something that annoyed you. Open it as a GitHub issue, or copy it with the app's details to send another way.", theme::TEXT);
+            }
+            ui.add(egui::TextEdit::multiline(&mut self.dash.fb_message).hint_text("What happened, or what would make LockIn better?").char_limit(crate::feedback::MAX_LEN).desired_rows(6).desired_width(f32::INFINITY));
+            if configured {
+                ui.add(egui::TextEdit::singleline(&mut self.dash.fb_contact).hint_text("Discord or email, if you want a reply (optional)").char_limit(200).desired_width(f32::INFINITY));
+            }
+            if let Some(e) = &self.dash.fb_error {
+                para(ui, e, theme::ALERT);
+            }
+        });
         let has_text = !self.dash.fb_message.trim().is_empty();
         let busy = self.dash.fb_wait.is_some();
-        ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(!busy, secondary("Cancel")).clicked() {
-                *close = true;
-            }
-            let diagnostics = crate::feedback::diagnostics(&self.s);
-            if ui.add_enabled(has_text, secondary("Open as GitHub issue")).on_hover_text("Opens a prefilled issue in your browser; nothing is sent until you submit it there").clicked() {
-                open_url(&crate::feedback::issue_url(&self.dash.fb_message, &diagnostics));
-            }
-            if ui.add_enabled(has_text, secondary("Copy with details")).clicked() {
-                ui.ctx().copy_text(format!("{}\n\n---\n{diagnostics}", self.dash.fb_message.trim()));
-                self.dash.toast("Copied your message and the app's details");
-            }
+        dialog_footer(ui, |ui| {
             if configured && ui.add_enabled(has_text && !busy, primary(if busy { "Sending…" } else { "Send" })).clicked() {
                 self.dash.fb_error = None;
                 self.dash.fb_wait = Some(crate::feedback::status().0);
                 let ctx = ui.ctx().clone();
                 crate::feedback::send(&self.dash.fb_message, &self.dash.fb_contact, move || ctx.request_repaint());
+            }
+            let diagnostics = crate::feedback::diagnostics(&self.s);
+            if ui.add_enabled(has_text, secondary("Copy with details")).clicked() {
+                ui.ctx().copy_text(format!("{}\n\n---\n{diagnostics}", self.dash.fb_message.trim()));
+                self.dash.toast("Copied your message and the app's details");
+            }
+            let issue = if configured { secondary("Open as GitHub issue") } else { primary("Open as GitHub issue") };
+            if ui.add_enabled(has_text, issue).on_hover_text("Opens a prefilled issue in your browser; nothing is sent until you submit it there").clicked() {
+                open_url(&crate::feedback::issue_url(&self.dash.fb_message, &diagnostics));
+            }
+            if ui.add_enabled(!busy, secondary("Cancel")).clicked() {
+                *close = true;
             }
         });
         if busy {
@@ -2271,5 +2498,69 @@ mod tests {
         let enter = egui::Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
         assert_eq!(rename_ends_with(vec![enter]), (true, "Read chapter 3 again".to_string()));
         assert_eq!(rename_ends_with(click(pos2(600.0, 500.0))).0, true, "a click elsewhere ends it");
+    }
+
+    #[test]
+    fn the_session_strip_reflows_without_overlap_or_overflow_at_any_width() {
+        // Clock group, buttons, stats: a usual focus block, and a long phase with a penalty.
+        for (clock, buttons, stats) in [(190.0, 270.0, [110.0, 32.0, 72.0, 64.0]), (330.0, 270.0, [140.0, 40.0, 72.0, 64.0])] {
+            let mut last_rows = usize::MAX;
+            for width in (330..=1500).step_by(5).map(|w| w as f32) {
+                let plan = plan_strip(width, clock, buttons, &stats);
+                let mut parts = vec![(plan.clock, clock), (plan.buttons, buttons)];
+                parts.extend(plan.stats.iter().copied().zip(stats));
+                for &((row, x), w) in &parts {
+                    assert!(row < plan.rows, "{width}: row {row} of {}", plan.rows);
+                    assert!(x >= 0.0 && x + w <= width, "{width}: part at {x} wide {w} leaves the strip");
+                }
+                for (i, &((ra, xa), wa)) in parts.iter().enumerate() {
+                    for &((rb, xb), wb) in &parts[i + 1..] {
+                        assert!(ra != rb || xa + wa <= xb || xb + wb <= xa, "{width}: parts overlap on row {ra}");
+                    }
+                }
+                assert!(plan.rows <= last_rows, "{width}: a wider strip never needs more rows");
+                last_rows = plan.rows;
+            }
+            assert_eq!(last_rows, 1, "a wide strip is one row");
+        }
+        assert_eq!(plan_strip(560.0, 190.0, 270.0, &[110.0, 32.0, 72.0, 64.0]).rows, 2, "narrow: the numbers get their own row");
+        assert_eq!(plan_strip(420.0, 190.0, 270.0, &[110.0, 32.0, 72.0, 64.0]).rows, 3, "narrower: the buttons drop under the clock");
+    }
+
+    #[test]
+    fn a_dialog_keeps_its_title_and_actions_on_screen_however_long_its_body() {
+        for (w, h, paragraphs) in [(1280.0, 672.0, 40), (1180.0, 720.0, 40), (1180.0, 720.0, 1), (560.0, 440.0, 40), (560.0, 440.0, 1), (420.0, 320.0, 40)] {
+            let ctx = egui::Context::default();
+            theme::install(&ctx);
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h));
+            let (mut title, mut action, mut body, mut body_end) = (Rect::NOTHING, Rect::NOTHING, Rect::NOTHING, 0.0);
+            for _ in 0..4 {
+                let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                let _ = ctx.run_ui(raw, |ui| {
+                    let ctx = ui.ctx().clone();
+                    egui::Modal::new(Id::unique("test-dialog")).frame(dialog_frame()).show(&ctx, |ui| {
+                        ui.set_width(dialog_width(w));
+                        title = ui.label("Check tracking").rect;
+                        ui.add_space(10.0);
+                        body = dialog_body(ui, |ui| {
+                            for _ in 0..paragraphs {
+                                para(ui, "Each part waits for you: read the card beside the ball, then press Space or click Continue. Esc or Stop ends the tour.", theme::TEXT);
+                            }
+                            ui.min_rect()
+                        });
+                        body_end = ui.min_rect().bottom();
+                        dialog_footer(ui, |ui| {
+                            action = ui.add(primary("Start")).rect;
+                            ui.add(secondary("Close"));
+                        });
+                    });
+                });
+            }
+            assert!(screen.contains_rect(title), "{w}x{h}: title {title:?} off screen");
+            assert!(screen.contains_rect(action), "{w}x{h}: action {action:?} off screen");
+            assert!(action.top() > title.bottom(), "{w}x{h}: actions sit under the title");
+            assert!(body.width() <= dialog_width(w), "{w}x{h}: body wider than the dialog");
+            assert!(action.top() - body_end <= 30.0, "{w}x{h}: the actions follow the body, no empty band between");
+        }
     }
 }
