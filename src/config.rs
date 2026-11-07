@@ -320,6 +320,9 @@ pub struct Settings {
     /// amber looking away. Off, it stays blue and only turns red for alarms and blocked sites.
     pub ball_gaze_colors: bool,
     pub pill_theme: PillTheme,
+    /// Gradient glow on the timer bar and ball, and a brief glow around the screen edge when the
+    /// timer starts or the phase changes. Off draws plain shapes and never opens the edge window.
+    pub glow_effects: bool,
     pub calc_pos: Option<[f32; 2]>,
     pub tour_done: bool,
     /// Start LockIn when the user signs in to Windows (HKCU Run entry).
@@ -399,6 +402,7 @@ impl Default for Settings {
             pill_clock: true,
             ball_gaze_colors: true,
             pill_theme: PillTheme::Glass,
+            glow_effects: true,
             calc_pos: None,
             tour_done: false,
             launch_at_startup: false,
@@ -995,6 +999,15 @@ mod tests {
         let s: Settings = serde_json::from_str(old).unwrap();
         assert_eq!((s.focus_min, s.short_break_min, s.pill_opacity, s.tour_done), (45, 7, 0.7, true));
         assert_eq!(s.keybinds, crate::hotkeys::Keybinds::default());
+    }
+
+    #[test]
+    fn glow_effects_start_on_for_older_settings_and_a_choice_to_turn_them_off_is_kept() {
+        let old: Settings = serde_json::from_str(r#"{"focus_min":45,"pill_theme":"Slate"}"#).unwrap();
+        assert!(old.glow_effects, "settings saved before the glow existed get it");
+        let off = Settings { glow_effects: false, ..Settings::default() };
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
+        assert!(!back.glow_effects);
     }
 
     fn fresh_dir(tag: &str) -> PathBuf {

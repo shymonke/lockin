@@ -3,13 +3,16 @@
 //! coordinates, and each can have its own scaling, so everything here works on the OS's own
 //! pixels (the process is per-monitor DPI aware) rather than egui points.
 
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::core::BOOL;
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     CreateRoundRectRgn, GetMonitorInfoW, MonitorFromRect, SetWindowRgn, HRGN, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetSystemMetrics, GetWindowRect, SetWindowPos, SM_SWAPBUTTON, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    EnumThreadWindows, GetCursorPos, GetSystemMetrics, GetWindowRect, GetWindowTextW, SetWindowPos, HWND_TOPMOST, SM_SWAPBUTTON,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
 };
 
 /// A rectangle in physical screen pixels (right/bottom exclusive).
@@ -89,6 +92,36 @@ pub fn window_rect(hwnd: isize) -> Option<Px> {
 pub fn move_window(hwnd: isize, l: i32, t: i32) {
     // SAFETY: as above.
     let _ = unsafe { SetWindowPos(HWND(hwnd as *mut _), None, l, t, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
+}
+
+/// This thread's top-level window titled `title` (an egui viewport's window).
+pub fn own_window(title: &str) -> Option<isize> {
+    struct Find<'a> {
+        title: &'a str,
+        found: isize,
+    }
+    unsafe extern "system" fn each(hwnd: HWND, lp: LPARAM) -> BOOL {
+        // SAFETY: `lp` is the `Find` below, alive for the synchronous enumeration.
+        let find = unsafe { &mut *(lp.0 as *mut Find) };
+        let mut buf = [0u16; 64];
+        // SAFETY: a live window of this thread, during enumeration.
+        let len = unsafe { GetWindowTextW(hwnd, &mut buf) } as usize;
+        if find.title.encode_utf16().eq(buf[..len].iter().copied()) {
+            find.found = hwnd.0 as isize;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut find = Find { title, found: 0 };
+    // SAFETY: synchronous enumeration of this UI thread's top-level windows only.
+    let _ = unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(each), LPARAM(&mut find as *mut Find as isize)) };
+    (find.found != 0).then_some(find.found)
+}
+
+/// Put the window exactly over `r` (physical pixels), above other windows, without activating it.
+pub fn cover(hwnd: isize, r: Px) {
+    // SAFETY: as `move_window`.
+    let _ = unsafe { SetWindowPos(HWND(hwnd as *mut _), Some(HWND_TOPMOST), r.l, r.t, r.w(), r.h(), SWP_NOACTIVATE) };
 }
 
 pub fn cursor() -> Option<(i32, i32)> {

@@ -70,6 +70,8 @@ pub struct Fold {
     drag: Option<Drag>,
     /// Hit shape last given to the window (window pixels, corner radius); `None` = whole window.
     shape: Option<Option<(Px, i32)>>,
+    /// Gradient meshes: the bar or the morph, the clock's disc, the ball's core.
+    pub glow: [crate::glow::Cache; 3],
 }
 
 impl Default for Fold {
@@ -83,6 +85,7 @@ impl Default for Fold {
             hover_block: false,
             drag: None,
             shape: None,
+            glow: Default::default(),
         }
     }
 }
@@ -223,7 +226,7 @@ impl Fold {
             }
         }
         let cursor = bounds::cursor().zip(bounds::window_rect(hwnd)).map(|(c, w)| origin + vec2((c.0 - w.l) as f32, (c.1 - w.t) as f32) / ppp);
-        let pill_rect = Rect::from_min_size(origin, pill).shrink(2.0);
+        let pill_rect = Rect::from_min_size(origin, pill).shrink(crate::ui::PILL_INSET);
         let ball = origin + self.ball;
         // The hover zone stays inside the pill's height: a cursor that unfolds the ball must also
         // hold the pill open, or one resting at the zone's edge would unfold and refold forever.
@@ -290,13 +293,15 @@ impl Fold {
                 let k = if self.stage == Stage::Folding { ease(t / MORPH) } else { 1.0 - ease(t / MORPH) };
                 // The pill shrinks into the ball's own disc and the clock fades in over the last
                 // part, so the folded ball takes over without a pop.
+                let [body, disc, core] = &mut self.glow;
+                let glow = |cache| look.glow.then_some(Glow { cache, from: look.halo, to: look.tone });
                 if look.clock {
-                    morph(&p, pill_rect, ball, k, look.fill, look.fill, look.edge, EXTENT);
+                    morph(&p, pill_rect, ball, k, look.fill, look.fill, look.edge, EXTENT, glow(body));
                     let mut q = p.clone();
                     q.multiply_opacity(((k - 0.6) / 0.4).clamp(0.0, 1.0));
-                    clock_ball(&q, ball, look);
+                    clock_ball(&q, ball, look, [disc, core]);
                 } else {
-                    morph(&p, pill_rect, ball, k, look.fill, look.tone, look.edge, R);
+                    morph(&p, pill_rect, ball, k, look.fill, look.tone, look.edge, R, glow(body));
                 }
                 if t >= MORPH {
                     let next = if self.stage == Stage::Folding { Stage::Folded } else { Stage::Open };
@@ -311,7 +316,8 @@ impl Fold {
                 }
                 // Cursor polling for the hover (the ball sees no events once the cursor is off it).
                 ctx.request_repaint_after(Duration::from_millis(150));
-                clock_ball(&p, ball, look);
+                let [_, disc, core] = &mut self.glow;
+                clock_ball(&p, ball, look, [disc, core]);
                 (false, 1.0)
             }
         };
@@ -320,9 +326,10 @@ impl Fold {
         // hitch, and the morph never leaves the pill's rect.
         if hwnd != 0 {
             let shape = if self.stage == Stage::Folded {
-                Rect::from_center_size(ball, Vec2::splat(EXTENT * 2.0 + 2.0))
+                let halo = if look.glow { 2.0 * crate::glow::BALL_HALO } else { 0.0 };
+                Rect::from_center_size(ball, Vec2::splat(EXTENT * 2.0 + 2.0 + halo))
             } else {
-                pill_rect.expand(1.0)
+                pill_rect.expand(if look.glow { crate::glow::PILL_HALO + 1.0 } else { 1.0 })
             };
             let to_px = |v: f32| (v * ppp).round() as i32;
             let r = shape.translate(-origin.to_vec2());
@@ -337,13 +344,27 @@ impl Fold {
     }
 }
 
+/// The bar's halo and gradient during a morph: halo colour `from` on the pill, `to` on the ball.
+pub struct Glow<'a> {
+    pub cache: &'a mut crate::glow::Cache,
+    pub from: egui::Color32,
+    pub to: egui::Color32,
+}
+
 /// The pill ⇄ ball morph: `k` 0 is the full pill rect, 1 a disc of `radius` at `ball`. The fill
-/// blends from the pill's to `tone` and the edge fades out on the way.
+/// blends from the pill's to `tone` and the edge fades out on the way. With `glow`, the fill is the
+/// gradient surface turning into the ball's lit core (when `tone` differs from `fill`) and the
+/// halo follows the shape.
 #[allow(clippy::too_many_arguments)]
-pub fn morph(p: &egui::Painter, full: Rect, ball: Pos2, k: f32, fill: egui::Color32, tone: egui::Color32, edge: egui::Color32, radius: f32) {
+pub fn morph(p: &egui::Painter, full: Rect, ball: Pos2, k: f32, fill: egui::Color32, tone: egui::Color32, edge: egui::Color32, radius: f32, glow: Option<Glow<'_>>) {
     let small = Rect::from_center_size(ball, Vec2::splat(radius * 2.0));
     let rect = Rect::from_min_max(full.min.lerp(small.min, k), full.max.lerp(small.max, k));
-    p.rect_filled(rect, CornerRadius::same(255), fill.lerp_to_gamma(tone, k));
+    match glow {
+        Some(g) => crate::glow::Body::fold(rect, k, fill, tone, g.from, g.to, tone != fill).draw(p, g.cache),
+        None => {
+            p.rect_filled(rect, CornerRadius::same(255), fill.lerp_to_gamma(tone, k));
+        }
+    }
     p.rect_stroke(rect, CornerRadius::same(255), Stroke::new(1.0, edge.gamma_multiply(1.0 - k)), StrokeKind::Inside);
 }
 
@@ -360,22 +381,41 @@ pub struct Look {
     pub progress: f32,
     /// Clock ring and hand around the ball; off draws the plain ball.
     pub clock: bool,
+    /// The bar's status colour: its halo, which the ball's own takes over as it folds.
+    pub halo: egui::Color32,
+    /// Gradient surfaces and halos (Settings → Timer bar → Glow effects).
+    pub glow: bool,
 }
 
 /// The LockIn mark as a live clock: the phase fills the ring with round ends, a hand points at
-/// where it has reached, and the state-coloured ball sits in the middle.
-fn clock_ball(p: &egui::Painter, c: Pos2, look: &Look) {
+/// where it has reached, and the state-coloured ball sits in the middle. `glow` holds the
+/// disc's and the core's meshes.
+fn clock_ball(p: &egui::Painter, c: Pos2, look: &Look, glow: [&mut crate::glow::Cache; 2]) {
+    use crate::glow::Body;
+    let [disc_mesh, core_mesh] = glow;
     // A dark rim keeps the ball readable on light pages and busy wallpapers alike.
     let rim = Stroke::new(1.0, egui::Color32::from_black_alpha(150));
+    let mut core = |p: &egui::Painter, halo: bool| {
+        if look.glow {
+            let ball = Body::ball(c, R, look.tone, look.tone);
+            Body { halo_alpha: if halo { ball.halo_alpha } else { 0.0 }, ..ball }.draw(p, core_mesh);
+        } else {
+            p.circle_filled(c, R, look.tone);
+        }
+    };
     if !look.clock {
-        p.circle_filled(c, R, look.tone);
+        core(p, true);
         p.circle_stroke(c, R + 0.5, rim);
         return;
     }
     let ring_r = R + 5.5;
     let width = 3.5;
     let disc = ring_r + width / 2.0 + 3.0;
-    p.circle_filled(c, disc, look.fill);
+    if look.glow {
+        Body::disc(c, disc, look.fill, look.tone).draw(p, disc_mesh);
+    } else {
+        p.circle_filled(c, disc, look.fill);
+    }
     p.circle_stroke(c, disc - 0.5, rim);
     p.circle_stroke(c, disc - 1.5, Stroke::new(1.0, look.edge));
     p.circle_stroke(c, ring_r, Stroke::new(width, theme::RAISED));
@@ -388,7 +428,7 @@ fn clock_ball(p: &egui::Painter, c: Pos2, look: &Look) {
         p.circle_filled(at(0.0, ring_r), width / 2.0, look.ring);
         p.circle_filled(at(frac, ring_r), width / 2.0, look.ring);
     }
-    p.circle_filled(c, R, look.tone);
+    core(p, false);
     // Hand toward the ring's end, drawn into the ball in the theme's dark, with the logo's light hub.
     p.line_segment([c, at(frac, R - 2.5)], Stroke::new(2.2, theme::BG));
     p.circle_filled(c, 2.4, theme::TEXT);

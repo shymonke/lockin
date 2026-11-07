@@ -23,7 +23,8 @@
 //! The tour runs on the monitor the timer bar is on (its whole area, in points from its real
 //! origin, so monitors left of or above the primary one work).
 
-use crate::fold::{morph, MORPH};
+use crate::fold::{morph, Glow, MORPH};
+use crate::glow::Body;
 use crate::policy::SCREEN_DOTS as DOTS;
 use crate::theme;
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Ui, Vec2, ViewportCommand};
@@ -468,6 +469,10 @@ pub struct Ball {
     /// The timer bar's colours, so the fold and unfold match it.
     fill: Color32,
     edge: Color32,
+    /// The bar's status colour while glow effects are on: the fold's halo starts from it.
+    glow: Option<Color32>,
+    /// Gradient meshes: the fold, and the ball on tour.
+    meshes: [crate::glow::Cache; 2],
     /// Last cue whose entry sound played.
     cued: Option<usize>,
     done_sampling: bool,
@@ -526,7 +531,9 @@ struct Card {
 impl Ball {
     /// `ball` is the folded ball's centre in the pill window and `folded` how far the timer bar
     /// is folded right now (0 open, 1 the ball): the fold carries on from there.
-    pub fn new(script: &'static [Cue], home: Pos2, monitor: Rect, ball: Vec2, folded: f32, fill: Color32, edge: Color32) -> Ball {
+    /// `glow` is the bar's status colour when glow effects are on.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(script: &'static [Cue], home: Pos2, monitor: Rect, ball: Vec2, folded: f32, fill: Color32, edge: Color32, glow: Option<Color32>) -> Ball {
         let since = Instant::now().checked_sub(Duration::from_secs_f32(MORPH * unease(folded))).unwrap_or_else(Instant::now);
         Ball {
             script,
@@ -537,6 +544,8 @@ impl Ball {
             ball,
             fill,
             edge,
+            glow,
+            meshes: Default::default(),
             cued: None,
             done_sampling: false,
             started: false,
@@ -592,7 +601,7 @@ impl Ball {
     }
 
     /// Move the ball window over screen point `c` and draw the ball there.
-    fn show_at(&self, ui: &Ui, p: &egui::Painter, c: Pos2, look: Look) -> Option<Card> {
+    fn show_at(&mut self, ui: &Ui, p: &egui::Painter, c: Pos2, look: Look) -> Option<Card> {
         ui.ctx().send_viewport_cmd(ViewportCommand::OuterPosition(c - Vec2::splat(BALL_WIN / 2.0)));
         let monitor = Rect::from_min_max(self.local(ui, self.monitor.min), self.local(ui, self.monitor.max));
         self.draw(p, self.local(ui, c), self.monitor.center() - c, text_area(monitor, p.clip_rect()), look)
@@ -687,8 +696,10 @@ impl Ball {
                     Stage::Unfold => 1.0 - ease(t / MORPH),
                     _ => 0.0,
                 };
-                let full = Rect::from_min_size(self.local(ui, self.home), pill).shrink(2.0);
-                morph(&p, full, self.local(ui, self.home_ball()), k, self.fill, theme::GAZE, self.edge, R);
+                let full = Rect::from_min_size(self.local(ui, self.home), pill).shrink(crate::ui::PILL_INSET);
+                let ball = self.local(ui, self.home_ball());
+                let glow = self.glow.map(|from| Glow { cache: &mut self.meshes[0], from, to: theme::GAZE });
+                morph(&p, full, ball, k, self.fill, theme::GAZE, self.edge, R, glow);
                 match self.stage {
                     Stage::Fold if t >= MORPH => self.go(Stage::Grow),
                     Stage::Unfold if t >= MORPH => self.go(Stage::Settle),
@@ -706,8 +717,10 @@ impl Ball {
                     None => p,
                 };
                 // The closed ball where the pill folds, whatever size the window has right now.
-                let full = Rect::from_min_size(self.local(ui, self.home), pill).shrink(2.0);
-                morph(&p, full, self.local(ui, self.home_ball()), 1.0, self.fill, theme::GAZE, self.edge, R);
+                let full = Rect::from_min_size(self.local(ui, self.home), pill).shrink(crate::ui::PILL_INSET);
+                let ball = self.local(ui, self.home_ball());
+                let glow = self.glow.map(|from| Glow { cache: &mut self.meshes[0], from, to: theme::GAZE });
+                morph(&p, full, ball, 1.0, self.fill, theme::GAZE, self.edge, R, glow);
                 match outcome {
                     Resize::Retry => {}
                     Resize::Done => self.go(if grow { Stage::Out } else { Stage::Unfold }),
@@ -840,7 +853,7 @@ impl Ball {
     /// The ball at `c` (local): halo, a thump on the beat, a fading ping ring, the head-turn
     /// arrows, and the instruction card or a caption, kept within `area`. Returns the card while
     /// one is shown.
-    fn draw(&self, p: &egui::Painter, c: Pos2, inward: Vec2, area: Rect, look: Look) -> Option<Card> {
+    fn draw(&mut self, p: &egui::Painter, c: Pos2, inward: Vec2, area: Rect, look: Look) -> Option<Card> {
         if look.show <= 0.0 {
             // Gone for the look away: nothing at all on screen.
             return None;
@@ -850,8 +863,14 @@ impl Ball {
         let halo = 6.0 + 4.0 * thump.max(look.breathe.unwrap_or(0.0));
         let halo_alpha = 0.2 + 0.1 * thump;
         let tone = if look.dim { theme::GAZE.gamma_multiply(0.45) } else { theme::GAZE }.gamma_multiply(look.show);
-        p.circle_filled(c, R + halo, tone.gamma_multiply(halo_alpha));
-        p.circle_filled(c, R, tone);
+        if self.glow.is_some() {
+            // At rest exactly the folded ball's glow, so the fold hands over without a jump.
+            let ball = Body::ball(c, R, tone, tone);
+            Body { halo_width: halo + 1.0, halo_alpha: ball.halo_alpha * (1.0 + 0.5 * thump), ..ball }.draw(p, &mut self.meshes[1]);
+        } else {
+            p.circle_filled(c, R + halo, tone.gamma_multiply(halo_alpha));
+            p.circle_filled(c, R, tone);
+        }
         p.circle_stroke(c, R + 0.5, Stroke::new(1.0, Color32::from_black_alpha(150).gamma_multiply(look.show)));
         if since_pulse < 0.6 {
             let k = since_pulse / 0.6;
@@ -1240,7 +1259,7 @@ mod tests {
         assert_eq!(startup_abandon(false, START_MAX), Some(START_TIMEOUT));
         // Giving up tells the worker to stop: a tour still queued or opening the camera never
         // starts its clock.
-        let mut ball = Ball::new(TOUR, Pos2::ZERO, Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0)), Vec2::ZERO, 1.0, Color32::BLACK, Color32::WHITE);
+        let mut ball = Ball::new(TOUR, Pos2::ZERO, Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0)), Vec2::ZERO, 1.0, Color32::BLACK, Color32::WHITE, None);
         let clock = ball.clock();
         assert!(matches!(ball.abandon(START_TIMEOUT), Step::Abandoned(START_TIMEOUT)));
         assert!(clock.cancelled() && !clock.start_at(Instant::now()));

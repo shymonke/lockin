@@ -205,6 +205,8 @@ pub struct App {
     pub demo: Option<demo::Demo>,
     /// The timer bar's window (0 until its first frame).
     pub root_hwnd: isize,
+    /// Screen-edge glow on a timer start or phase change (see `crate::glow`).
+    pub pulse: crate::glow::Pulse,
 }
 
 impl App {
@@ -299,8 +301,11 @@ impl App {
             seed,
             fold: {
                 let mut f = crate::fold::Fold::default();
-                // The ball's last place within the bar, if it still lies inside it.
+                // The ball's last place within the bar, if it still lies inside it (saved
+                // relative to the bar's original window, without the glow margin).
                 if let Some([x, y]) = s_ball_offset {
+                    let m = crate::ui::GLOW_MARGIN;
+                    let (x, y) = (x + m, y + m);
                     if (0.0..=crate::ui::PILL.x).contains(&x) && (0.0..=crate::ui::PILL.y).contains(&y) {
                         f.ball = egui::vec2(x, y);
                     }
@@ -312,6 +317,7 @@ impl App {
             startup_error,
             demo: None,
             root_hwnd: 0,
+            pulse: crate::glow::Pulse::default(),
         };
         // Settings changed here (an older choice carried over to its link, old calibrations
         // claimed) save as usual.
@@ -340,6 +346,11 @@ impl App {
 
     pub fn alarm_active(&self) -> bool {
         self.alert.as_ref().is_some_and(|a| a.level == Level::Alarm)
+    }
+
+    /// A calibration, check or re-centring tour is starting, running or flying home.
+    pub fn calibrating(&self) -> bool {
+        self.cal.tour.is_some() || self.cal.ball_pending || self.cal.ball.is_some()
     }
 
     // ---------------------------------------------------------------- user intents
@@ -520,7 +531,8 @@ impl App {
             // The fold carries on from wherever the timer bar is (open, folding, or the ball,
             // possibly off-centre near an edge), in its own colours.
             let (fill, edge) = crate::theme::pill_colors(self.s.pill_theme);
-            let ball = crate::ball::Ball::new(script, home, monitor, self.fold.ball, self.fold.progress(), fill, edge);
+            let glow = self.s.glow_effects.then(|| self.status().0);
+            let ball = crate::ball::Ball::new(script, home, monitor, self.fold.ball, self.fold.progress(), fill, edge, glow);
             self.fold.reset();
             self.fold.release_shape(self.root_hwnd);
             self.cal.ball = Some(ball);
@@ -992,6 +1004,9 @@ impl App {
             let wanted = self.s.recentre_each_block && self.s.camera_enabled && self.demo.is_none() && mapped;
             self.block_anchored = !wanted || self.start_tour(TourKind::Anchor);
         }
+        // After the re-centring above, so a block start that brings up the ball never pulses.
+        let blocked = !self.s.glow_effects || self.calibrating();
+        self.pulse.observe(Instant::now(), self.pomo.running, self.pomo.phase, blocked, crate::glow::system_animations);
         let earned = self.pomo.earned_secs - self.earned_seen;
         if earned >= 1.0 {
             let seconds = earned as u64;
@@ -1092,6 +1107,7 @@ impl App {
     }
 
     pub fn shutdown(&mut self) {
+        self.pulse.cancel();
         let _ = self.vision.send(vision::Cmd::Quit);
         crate::tray::remove();
         // LockIn is closing: no window is left to report a failed write in.
@@ -1162,7 +1178,7 @@ mod tests {
     #[test]
     fn camera_errors_and_old_results_never_end_a_newer_tour_and_an_ended_tour_stops_its_clock() {
         use egui::{pos2, vec2, Color32, Rect, Vec2};
-        let ball = || crate::ball::Ball::new(crate::ball::TOUR, pos2(0.0, 0.0), Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0)), Vec2::ZERO, 1.0, Color32::BLACK, Color32::WHITE);
+        let ball = || crate::ball::Ball::new(crate::ball::TOUR, pos2(0.0, 0.0), Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0)), Vec2::ZERO, 1.0, Color32::BLACK, Color32::WHITE, None);
         let mut cal = CalState::default();
         assert!(cal.begin(TourKind::Calibrate));
         let first = cal.id;

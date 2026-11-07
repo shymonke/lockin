@@ -13,6 +13,7 @@ mod expr;
 mod fold;
 mod feedback;
 mod gaze_map;
+mod glow;
 mod hotkeys;
 mod memes;
 mod phone;
@@ -46,6 +47,7 @@ impl eframe::App for app::App {
         self.alert_window(&ctx);
         self.calc_window(&ctx);
         self.dashboard_window(&ctx);
+        self.glow_window(&ctx);
         window_frame::remove_overlay_frames();
     }
 

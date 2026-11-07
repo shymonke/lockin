@@ -1825,6 +1825,7 @@ impl App {
             row(ui, "Opacity", "It turns fully visible while your mouse is over it", |ui| {
                 ui.add(egui::Slider::new(&mut s.pill_opacity, 0.3..=1.0).show_value(false));
             });
+            switch(ui, "Glow effects", "A soft glow on the bar and ball, and a brief glow around the screen edge when the timer starts or the phase changes", &mut s.glow_effects);
         });
         Self::group(ui, "Ball", "When idle the bar folds into a ball. Drag the ball or the bar anywhere on the screen; rest the mouse on the ball or click it to open the bar. It turns red on a blocked site or alarm.", |ui| {
             switch(ui, "Fold into a ball when idle", "It opens again under the mouse or for an alert", &mut s.pill_fold);

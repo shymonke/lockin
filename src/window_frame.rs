@@ -109,7 +109,7 @@ unsafe extern "system" fn remove_frame(hwnd: HWND, _: LPARAM) -> BOOL {
         let mut title = [0u16; 128];
         let len = GetWindowTextW(hwnd, &mut title) as usize;
         let title = String::from_utf16_lossy(&title[..len]);
-        if !matches!(title.as_str(), "LockIn" | "LockIn alert" | "Normal Calculator" | "LockIn demo backdrop") {
+        if !matches!(title.as_str(), "LockIn" | "LockIn alert" | "Normal Calculator" | "LockIn demo backdrop" | crate::glow::WINDOW_TITLE) {
             return BOOL(1);
         }
         // Settings keeps its native decorations. The property is destroyed with the HWND,

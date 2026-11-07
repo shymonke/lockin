@@ -12,7 +12,19 @@ use eframe::egui::{
     ViewportCommand, ViewportId,
 };
 
-pub const PILL: egui::Vec2 = vec2(554.0, 60.0);
+/// Room each side of the bar inside its window for the glow (`crate::glow::PILL_HALO` plus the
+/// hit region's pixel); the bar itself stays 550 × 56.
+pub const GLOW_MARGIN: f32 = 6.0;
+/// The timer bar's window.
+pub const PILL: egui::Vec2 = vec2(554.0 + 2.0 * GLOW_MARGIN, 60.0 + 2.0 * GLOW_MARGIN);
+/// The bar's inset within its window.
+pub const PILL_INSET: f32 = 2.0 + GLOW_MARGIN;
+
+/// The bar in a window whose client area starts at `min`.
+pub fn pill_rect(min: egui::Pos2) -> Rect {
+    Rect::from_min_size(min, PILL).shrink(PILL_INSET)
+}
+
 /// Seconds an alert card takes to grow out of the folded ball.
 const EMERGE: f32 = 0.45;
 /// Alert card geometry: window width; the card's top edge to the meme or tag; the meme with
@@ -277,7 +289,7 @@ impl App {
         }
     }
 
-    fn status(&self) -> (Color32, String) {
+    pub(crate) fn status(&self) -> (Color32, String) {
         let brain = self.s.brainrot;
         if let Some(left) = self.pomo.brb {
             return if left < 0.0 {
@@ -326,7 +338,7 @@ impl App {
             return;
         }
         let full = ui.max_rect();
-        let rect = Rect::from_min_size(full.min, PILL).shrink(2.0);
+        let rect = pill_rect(full.min);
         let hwnd = self.root_hwnd;
 
         // Place top-centre of its monitor's work area on first run (or after "Move the timer bar
@@ -335,7 +347,8 @@ impl App {
         match (self.s.overlay_pos, crate::bounds::window_rect(hwnd), info.outer_rect) {
             (None, Some(w), _) => {
                 let area = crate::bounds::work_area(w);
-                let top = (12.0 * ctx.pixels_per_point()).round() as i32;
+                // The bar itself 12 pt below the top, whatever room its window keeps for the glow.
+                let top = ((12.0 - GLOW_MARGIN) * ctx.pixels_per_point()).round() as i32;
                 crate::bounds::move_window(hwnd, area.l + (area.w() - w.w()) / 2, area.t + top);
                 self.fold.ball = PILL / 2.0;
                 self.s.overlay_pos = info.outer_rect.map(|r| [r.min.x.round(), r.min.y.round()]);
@@ -346,7 +359,9 @@ impl App {
             _ => {}
         }
         let home = info.outer_rect.map(|r| r.min).or(self.s.overlay_pos.map(|[x, y]| pos2(x, y))).unwrap_or(pos2(0.0, 0.0));
-        let ball_at = [self.fold.ball.x.round(), self.fold.ball.y.round()];
+        // Saved relative to the bar's original 554 × 60 window, so a ball placed before the glow
+        // margin existed keeps its place on the bar.
+        let ball_at = [(self.fold.ball.x - GLOW_MARGIN).round(), (self.fold.ball.y - GLOW_MARGIN).round()];
         if self.s.ball_offset != Some(ball_at) && !self.fold.dragging() {
             self.s.ball_offset = Some(ball_at);
         }
@@ -358,7 +373,8 @@ impl App {
                 self.alert_from = (!self.fold.is_open()).then(|| self.fold.ball_center(home));
             }
         }
-        let (tone, label) = self.status();
+        let (status_tone, label) = self.status();
+        let tone = soft_color(&ctx, Id::unique("pill-tone"), status_tone);
         // The ball keeps the calibration ball's blue and turns red for trouble. With gaze colours
         // on, it also shows where you look during focus: blue screen, green book, amber away.
         let watching = self.pomo.focusing() && self.s.camera_enabled;
@@ -381,6 +397,8 @@ impl App {
             edge: edge_color,
             progress: self.phase_progress(),
             clock: self.s.pill_clock,
+            halo: tone,
+            glow: self.s.glow_effects,
         };
         let hold_open = self.alert.is_some() || self.pill_adding;
         let fold_after = self.s.pill_fold.then(|| std::time::Duration::from_secs(self.s.pill_fold_secs.max(1) as u64));
@@ -400,10 +418,13 @@ impl App {
         let rest = self.s.pill_opacity.clamp(0.3, 1.0);
         ui.multiply_opacity(rest + (1.0 - rest) * lift);
 
-        let tone = soft_color(&ctx, Id::unique("pill-tone"), tone);
         let edge = soft_color(&ctx, Id::unique("pill-edge"), if self.alarm_active() { theme::ALERT.gamma_multiply(0.7) } else { edge_color });
         let p = ui.painter().clone();
-        p.rect_filled(rect, CornerRadius::same(255), fill);
+        if self.s.glow_effects {
+            crate::glow::Body::pill(rect, fill, tone).draw(&p, &mut self.fold.glow[0]);
+        } else {
+            p.rect_filled(rect, CornerRadius::same(255), fill);
+        }
         // Dark outer rim for light backgrounds, light inner hairline for dark ones.
         p.rect_stroke(rect, CornerRadius::same(255), Stroke::new(1.0, theme::RIM), StrokeKind::Inside);
         p.rect_stroke(rect.shrink(1.0), CornerRadius::same(255), Stroke::new(1.0, edge), StrokeKind::Inside);
@@ -701,6 +722,54 @@ impl App {
         if t < 0.3 {
             ctx.request_repaint();
         }
+    }
+
+    /// The screen-edge pulse: a click-through window that never takes focus, over the whole
+    /// monitor the bar is on, existing only while a pulse runs (egui closes a viewport the frame
+    /// it is no longer shown). Effects off or a calibration running, there is none.
+    pub fn glow_window(&mut self, ctx: &egui::Context) {
+        if !self.s.glow_effects || self.calibrating() {
+            self.pulse.cancel();
+            return;
+        }
+        if self.pulse.pending(self.pomo.running, self.pomo.phase) {
+            // A start or phase change from this frame's clicks: `tick` looks at it next frame.
+            ctx.request_repaint();
+        }
+        let Some((t, phase)) = self.pulse.at(std::time::Instant::now()) else { return };
+        let Some(monitor) = crate::bounds::window_rect(self.root_hwnd).map(|w| crate::bounds::monitor_of(w).1) else {
+            self.pulse.cancel();
+            return;
+        };
+        // A pixel short of the monitor's height: Windows takes a topmost window covering a whole
+        // monitor for a fullscreen app and can drop the taskbar behind it.
+        let cover = crate::bounds::Px { b: monitor.b - 1, ..monitor };
+        // Points of the bar's monitor for creation; the window is then put on the exact pixels.
+        let ppp = ctx.pixels_per_point();
+        let builder = ViewportBuilder::default()
+            .with_title(crate::glow::WINDOW_TITLE)
+            .with_position(pos2(cover.l as f32 / ppp, cover.t as f32 / ppp))
+            .with_inner_size(vec2(cover.w() as f32 / ppp, cover.h() as f32 / ppp))
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_always_on_top()
+            .with_taskbar(false)
+            .with_resizable(false)
+            .with_mouse_passthrough(true)
+            .with_active(false);
+        let tint = if phase == Phase::Focus { theme::FOCUS } else { theme::BREAK };
+        let mesh = &mut self.pulse.mesh;
+        ctx.show_viewport_immediate(ViewportId::from_hash_of("glow"), builder, |ui, _| {
+            let r = ui.max_rect();
+            ui.painter().add(mesh.shape(crate::glow::perimeter_key(r, t, tint, theme::GAZE), |m| crate::glow::perimeter(m, r, t, tint, theme::GAZE)));
+        });
+        // Per-monitor scaling: winit may rescale the window on its first DPI change; put it back.
+        if let Some(hwnd) = crate::bounds::own_window(crate::glow::WINDOW_TITLE) {
+            if crate::bounds::window_rect(hwnd) != Some(cover) {
+                crate::bounds::cover(hwnd, cover);
+            }
+        }
+        ctx.request_repaint();
     }
 
     pub fn calc_window(&mut self, ctx: &egui::Context) {

@@ -29,7 +29,11 @@ analysed in memory and never saved. The screen layer never captures pixels.
   the ball. The bar and the ball always stay whole inside the work area of their monitor (the
   taskbar left clear), after a drag, an unfold near an edge, a scaling change, a monitor unplugged
   or a saved position from another layout; monitors left of or above the main one work too.
-  Minimising (Win+M, Win+D) never hides it.
+  Minimising (Win+M, Win+D) never hides it. The bar and the ball have a soft gradient surface and
+  a glow in their status colour, and when the timer starts or the phase changes a gentle glow
+  swells and fades around the edges of the bar's monitor (about 1.5 s, click-through, never takes
+  focus; skipped during calibration and when Windows' "Show animations" is off). Settings → Timer
+  bar → "Glow effects" off draws the plain bar and ball and never shows the edge glow.
 - **Tray icon**: click opens the main window; right-click for start/pause, step away, the
   calculator, click-through (each with its current shortcut), Start with Windows (checked while
   on), Restart and Quit. LockIn has no taskbar button: closing or minimising the main window tucks
