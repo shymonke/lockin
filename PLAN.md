@@ -1,39 +1,57 @@
-# LockIn night plan
+# Morning
 
-## Done
-- `36169bc`: settings preservation/save notices; 120 tests.
-- `3c78b3a`: timer reflow/concise popups; 122 tests; user PASS.
-- `4dbb0c7`: camera-ID calibration isolation; 123 tests; user visual check pending.
-- `d0db21f`: screen-bounded calibration cards/captions; 125 tests; user says bounds work, appearance discussion only.
-- `f2377fd`: look-away ball exit before capture; 127 tests; user PASS; dashboard, fold, drag and settings PASS.
-- `918d961`: gradient pill/ball glows and screen pulse; 136 tests; user checks 11–14 pending; halo extends click outline ~7 pt.
-- Themes builder interrupted before product edits; themes deferred until user chooses ball-visibility design.
+## Commits
+- `36169bc`: preserve unreadable settings and report save failures; 120 tests.
+- `3c78b3a`: timer-strip reflow and concise bounded popups; 122 tests; user PASS.
+- `4dbb0c7`: isolate calibrations by camera device ID; 123 tests; user check pending.
+- `d0db21f`: constrain calibration cards/captions to screen; 125 tests; bounds work, appearance discussion pending.
+- `f2377fd`: directional ball exit before look-away capture; 127 tests; user PASS.
+- `918d961`: gradient pill/ball glows and screen-edge pulse; 136 tests; checks 11–14 pending.
+- `51e64d5`: calibration warns/saves, dashboard split, clippy and reachable diagnostic panic cleanup; 136 tests, build and clippy PASS.
+- Night changes share one green checkpoint because 27 baseline clippy errors prevented earlier all-green commits; nothing pushed; dispatching stopped.
 
-## Queue
-1. Blocked — disappearing ball: code inspection cannot distinguish OS hide/minimize/topmost loss; no speculative force-show fix; needs user's state observation during disappearance.
-2. Calibration implemented: light/jitter/coverage/fit/score warn and save; missing face/eyes still fails; parent 136 tests/build pass; commit waits for baseline clippy cleanup (27 errors).
-3. Ball visibility options documented below; card appearance unchanged pending discussion.
-4. Dashboard split implemented: 2570→969 lines plus layout/tasks/settings/stats modules; parent 136 tests/build pass; unchanged 27 baseline clippy errors block commit until cleanup.
-5. Clippy warnings cleanup and reachable production camera/file/network unwrap review; behaviour unchanged.
-6. Write Morning commit lines, numbered user checklist (including glows 11–14), design options and one-line blockers; stop dispatching.
-- Deferred: themes until user selects visibility option; phone HTTP; tech-stack write-up only on request.
-- Commit gate: baseline clippy has 27 errors (type complexity, enum names, iterator/style lints); keep package edits uncommitted until queued lint cleanup makes test/build/clippy all green.
+## My visual checklist
+1. Normal/dim lighting and mild jitter: calibration completes and saves, with warnings rather than quality errors.
+2. Thin screen-spot coverage still saves with an honest warning; if a map cannot fit, the note explains head-direction-only tracking.
+3. No readable face/eyes for an entire required activity: calibration fails without replacing saved positions.
+4. Space/Continue progression, Stop/Esc and left/right ball exit remain unchanged.
+5. A weak calibration check still saves its real score; Check tracking still opens and reports results.
+6. Home at full/narrow width: header, camera, history, tasks and ideas remain as before.
+7. Timer strip reflows as before; clock, actions, statistics and goal bar remain readable.
+8. Tasks/ideas: add, complete, reorder and rename still work; Enter/click-away ends renaming.
+9. Settings and Ctrl+Tab navigation still work; camera positions retain counts, gains and score.
+10. Calibrate/Check/feedback popups, first-run tour and toast retain appearance and dismissal behavior.
+11. Glows: pill gradient/halo remains legible and unclipped on varied backgrounds; halo extends the clickable outline by about 7 pt.
+12. Glows: Start/Resume/Skip produces one soft screen-edge pulse that fades; clicks pass through and focus stays put.
+13. Glows: fold/unfold is continuous and gaze/warning colours remain distinct; no screen-edge pulse during calibration.
+14. Glows: Settings → Timer bar → Look → Glow effects OFF restores plain shapes and disables the screen pulse.
+15. If the ball disappears: was Win+D, Win+M or Show Desktop used just beforehand?
+16. If it disappears: does Win+Tab show it on another virtual desktop?
+17. If it disappears: was a fullscreen/always-on-top app covering it, or was the dashboard recently focused?
+18. If it disappears: does hovering its old location restore it, or only the tray click?
+19. Overlay windows (pill, alerts, calculator) remain frameless; the calibration ball still pulses at look targets.
+20. CLI diagnostics: an unavailable camera/read failure or bad image path reports an error and exits 1 rather than panicking.
 
 ## Ball visibility: options for user
-- Recommended: two-tone dark/light ring — readable on varied backgrounds, no capture cost; sharper outline than the current look.
-- Stronger gradient halo — `918d961` already adds a gradient core/halo; check glows first, since more bloom can distract or wash out.
-- Calibration-only dim vignette — isolates the target; covers study content and could affect the calibration scene.
-- Adaptive background contrast — locally tunes the ball; screen-sampling cost/privacy surface and possible colour flicker.
-- Card appearance: bounds work per user; discuss size, density and placement before any visual change.
+- Recommended: two-tone dark/light ring — readable across backgrounds without screen capture; a sharper outline than the current appearance.
+- Stronger gradient halo — `918d961` already adds core/halo gradients; assess checks 11–14 first, since more bloom may distract or wash out.
+- Calibration-only dim vignette — isolates the target but covers study content and changes the calibration scene.
+- Adaptive background contrast — tunes colours locally but adds screen-sampling cost/privacy surface and possible flicker.
+- Card appearance: screen bounds work; discuss size, density and placement together before changing it.
+
+## Blocked / deferred
+- Ball disappearance remains UNFIXED: code inspection did not establish whether Windows hid/minimized it or lost its topmost state; need observations 15–18, not a speculative force-show workaround.
+- Themes remain deferred until the user selects a ball-visibility option; no theme product edits were made.
+- Phone-link HTTP remains deferred; tech-stack write-up only if requested.
 
 ## Decisions
 - No GUI/physical tests, app launches, cua-driver, screenshots, resizing or killing LockIn processes; user owns visuals; never touch real settings/data.
-- Parent orchestrates/reviews; fresh Opus 5.5 medium via Ruddr per package, never --resume-thread; 1–3 related items; at most two fresh corrective runs then mark Blocked and move on; never push.
-- Every brief includes verbatim: "Do NOT launch the app, use cua-driver, take screenshots, or run any GUI/physical test. Verify only with cargo test/build. End with a 'User visual checklist' of at most 5 bullets."
-- Every brief includes verbatim: "NO subagents/task/delegation. grep/LSP first, read ≤150 lines per read, no re-reads."
-- Every brief includes verbatim: "Delete code your change makes obsolete. No new settings, flags, abstractions or features beyond the request. No defensive code for impossible cases. Smallest diff that fully solves it."
-- Every brief includes verbatim: "Don't grow src/app/dashboard.rs, src/vision.rs or src/policy.rs net-larger; put new logic in focused modules."
-- Never steer new instructions into running builder; append requests to Queue for later. No Codex review unless asked; user picks findings to fix; no unsolicited hardening packages.
-- Parent reviews diff --stat then targeted ranges for duplication/dead code/unused params/magic numbers/clones/per-frame allocations; runs cargo test --profile fast -j 1, cargo build --profile fast -j 1, cargo clippy --profile fast -j 1 -- -D warnings; commit on wip/native-dashboard only if green.
-- On 429: checkpoint green edits, record retry time, wait in this chat until retry-after +2 minutes (sleep chunks ≤55 minutes), then fresh builder for unfinished package; no cron/second orchestrator; stop on third nightly 429.
-- No visibility redesign or calibration card restyling without user's choice; no Cloudflare/backend; single engine/native egui/no compiled-in webhook.
+- Parent orchestrates/reviews; fresh Opus 5.5 medium via Ruddr, never --resume-thread; 1–3 related items; at most two fresh corrective runs then one-line Blocked entry; never push.
+- Every brief: "Do NOT launch the app, use cua-driver, take screenshots, or run any GUI/physical test. Verify only with cargo test/build. End with a 'User visual checklist' of at most 5 bullets."
+- Every brief: "NO subagents/task/delegation. grep/LSP first, read ≤150 lines per read, no re-reads."
+- Every brief: "Delete code your change makes obsolete. No new settings, flags, abstractions or features beyond the request. No defensive code for impossible cases. Smallest diff that fully solves it."
+- Every brief: "Don't grow src/app/dashboard.rs, src/vision.rs or src/policy.rs net-larger; put new logic in focused modules."
+- Never steer new requests into running builders; queue separately; no Codex review unless asked, and user chooses which findings to fix.
+- Review diff --stat then targeted ranges for duplication/dead code/unused parameters/magic numbers/copies/per-frame allocations; parent runs cargo test --profile fast -j 1, cargo build --profile fast -j 1 and cargo clippy --profile fast -j 1 -- -D warnings; commit only green on wip/native-dashboard.
+- On 429: checkpoint green edits, record retry time, wait in this chat until retry-after +2 minutes using sleeps ≤55 minutes; fresh builder, no cron/second orchestrator; stop on third nightly 429.
+- No ball-visibility redesign/card restyling/themes without user choice; single engine/native egui/no Cloudflare/backend/compiled-in webhook.
