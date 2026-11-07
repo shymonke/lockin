@@ -71,6 +71,7 @@ pub static NO_CALIBRATION: Calibration = Calibration {
     book_samples: Vec::new(),
     away_samples: Vec::new(),
     version: 0,
+    camera_id: String::new(),
     camera: String::new(),
     lean: false,
     map: None,

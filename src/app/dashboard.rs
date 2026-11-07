@@ -1526,9 +1526,10 @@ impl App {
     }
 
     fn sec_camera(&mut self, ui: &mut Ui) {
-        let camera = self.camera_name();
+        let camera = self.camera_in_use();
         // A summary of each position (counts, gains, score), not a copy of its sample clouds.
-        let mine: Vec<&crate::config::Calibration> = self.s.calibrations.iter().filter(|c| c.camera == camera).collect();
+        let slots = self.s.camera_slots(camera.as_deref());
+        let mine: Vec<&crate::config::Calibration> = slots.iter().map(|&k| &self.s.calibrations[k]).collect();
         let names = crate::config::position_names(mine.iter().copied());
         let cals: Vec<([usize; 3], Option<f32>, Option<f32>, Option<f32>)> = mine
             .iter()
@@ -1594,14 +1595,16 @@ impl App {
                     self.dash.check_from = None;
                 }
                 if ui.add(secondary("Forget all")).clicked() {
-                    self.s.calibrations.retain(|c| c.camera != camera);
-                    self.send_calibrations();
-                    self.dash.toast("Calibration cleared");
+                    if let Some(camera) = &camera {
+                        self.s.forget_calibrations(camera);
+                        self.send_calibrations();
+                        self.dash.toast("Calibration cleared");
+                    }
                 }
             });
         });
         if let Some(i) = forget {
-            let slots = self.s.camera_slots(&camera);
+            let slots = self.s.camera_slots(camera.as_deref());
             if let Some(&k) = slots.get(i) {
                 self.s.calibrations.remove(k);
                 self.send_calibrations();
@@ -2147,7 +2150,7 @@ impl App {
         let failed: Vec<&crate::vision::CheckStep> = steps.iter().filter(|s| !ok(s)).collect();
         let lean = |s: &&crate::vision::CheckStep| s.name.starts_with("Leaning back");
         let mut advice = Vec::new();
-        if self.s.camera_calibrations(&self.camera_name()).is_empty() {
+        if self.s.camera_calibrations(self.camera_in_use().as_deref()).is_empty() {
             advice.push("Not calibrated for this camera: LockIn goes by head pose. Calibrate first.".to_string());
         } else if failed.is_empty() {
             advice.push("Every step read as expected.".into());

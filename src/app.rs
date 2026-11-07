@@ -438,20 +438,15 @@ impl App {
 
     /// A calibration tour's positions replace the camera in use's: sitting up, and leaning back
     /// when it was captured. Nothing is saved (or replaced) when the selected camera isn't in the
-    /// device list any more: its name is what the positions are kept under.
+    /// device list any more: its ID is what the positions are kept under.
     fn save_tour(&mut self, t: vision::Toured) -> Result<(Vec<&'static str>, Option<String>, Option<crate::config::CalScore>), String> {
         let score = t.upright.score.clone();
-        let camera = self.camera_name();
-        if camera.is_empty() {
+        let Some(camera) = self.camera_in_use() else {
             return Err("The selected camera is no longer listed; nothing was saved. Pick it in Settings, then calibrate again.".into());
-        }
-        self.s.calibrations.retain(|c| c.camera != camera);
-        for mut cal in std::iter::once(t.upright).chain(t.lean) {
-            cal.camera.clone_from(&camera);
-            self.s.calibrations.push(cal);
-        }
+        };
+        self.s.replace_calibrations(&camera, std::iter::once(t.upright).chain(t.lean));
         self.send_calibrations();
-        Ok((crate::config::position_names(&self.s.camera_calibrations(&camera)), t.note, score))
+        Ok((crate::config::position_names(&self.s.camera_calibrations(Some(&camera))), t.note, score))
     }
 
     fn end_tour(&mut self) {
@@ -473,15 +468,15 @@ impl App {
         }
     }
 
-    /// Name of the chosen camera while it is connected (the one `Camera::open(camera_id)` opens),
-    /// else empty, so no other camera's positions are used or replaced.
-    fn camera_name(&self) -> String {
-        self.s.camera_in_use(&self.cam.cameras).to_owned()
+    /// ID of the chosen camera while it is connected (the one `Camera::open(camera_id)` opens),
+    /// else `None`, so no other camera's positions are used or replaced.
+    fn camera_in_use(&self) -> Option<String> {
+        self.s.connected_camera_id(&self.cam.cameras).map(str::to_owned)
     }
 
     /// The vision worker judges against the camera in use's positions only.
     fn send_calibrations(&self) {
-        let _ = self.vision.send(vision::Cmd::SetCalibration(self.s.camera_calibrations(&self.camera_name())));
+        let _ = self.vision.send(vision::Cmd::SetCalibration(self.s.camera_calibrations(self.camera_in_use().as_deref())));
     }
 
     /// Start, stop or move the phone link to match the settings; its key is made on first use.
@@ -993,7 +988,7 @@ impl App {
         if self.pomo.phase != Phase::Focus || !self.pomo.started {
             self.block_anchored = false;
         } else if self.pomo.focusing() && !self.block_anchored {
-            let mapped = self.s.camera_calibrations(&self.camera_name()).iter().any(|c| c.map.is_some());
+            let mapped = self.s.camera_calibrations(self.camera_in_use().as_deref()).iter().any(|c| c.map.is_some());
             let wanted = self.s.recentre_each_block && self.s.camera_enabled && self.demo.is_none() && mapped;
             self.block_anchored = !wanted || self.start_tour(TourKind::Anchor);
         }

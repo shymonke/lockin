@@ -188,11 +188,15 @@ flowchart LR
   redo; a step mostly not judged says what to fix (for example "too dark: add light in front of you").
 - **Positions**: Settings → Camera lists the camera in use's positions (Forget one, or all).
   A camera without its own calibration goes by head pose until you calibrate it; switching cameras
-  back and forth keeps each one's positions. Cameras are told apart, and the chosen one found again
-  when a phone camera or capture card changes the device order, by name. A selection past the end
-  of the device list (the chosen camera unplugged) is reported as unavailable instead of opening
-  the first camera, and its positions are kept for when it comes back. Positions saved before
-  the screen map (calibration version 4) keep only their head pose until you calibrate again.
+  back and forth keeps each one's positions. Cameras, and their positions, are told apart by
+  Windows device ID (symbolic link), not name: two cameras of one model each keep their own, and
+  the chosen one is found again when a phone camera or capture card changes the device order. The
+  chosen camera unplugged is reported as unavailable instead of opening another, no other
+  camera's positions are used, and its own are kept for when it comes back. Positions saved by
+  older versions (by name) go to the one connected camera with that name, or with no name to the
+  only camera connected, and only if it has none of its own; otherwise they stay on file unused.
+  Positions saved before the screen map (calibration version 4) keep only their head pose until
+  you calibrate again.
   Each position shows its sample counts, the fitted eye gains and the check score.
 - **Camera mode**: LockIn asks the camera for its largest mode 1280 to 1920 px wide at 15 fps or
   more (1080p at 30 fps on most webcams, 4K webcams, phone cameras and capture cards), else the

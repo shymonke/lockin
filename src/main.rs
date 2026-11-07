@@ -162,13 +162,14 @@ fn diag_watch(secs: f64) {
     let _ = camera::startup();
     let cameras = camera::list();
     settings.adopt_cameras(&cameras);
-    let calibrations = settings.camera_calibrations(settings.camera_in_use(&cameras));
+    let calibrations = settings.camera_calibrations(settings.connected_camera_id(&cameras));
     let names = config::position_names(&calibrations);
     let face = vision::FaceModel::load().expect("face model");
     let mesh = vision::MeshModel::load().expect("face mesh model");
     let mut cam = camera::Camera::open(&settings.camera_id).expect("open camera");
     let mut f = camera::Frame { width: 0, height: 0, bgra: Vec::new() };
-    println!("{:?}, {} calibrated positions; {secs:.0} s", settings.camera_in_use(&cameras), calibrations.len());
+    let in_use = settings.connected_camera_id(&cameras).unwrap_or("not connected");
+    println!("{:?} ({in_use}), {} calibrated positions; {secs:.0} s", settings.camera_name, calibrations.len());
     println!("{:>5}  {:<7} {:>6} {:>6} {:>6} {:>11} {:>11} {:>6} {:<6}  why · quality", "s", "label", "yaw", "pitch", "head↓", "at", "eyes px", "margin", "pos");
     let started = Instant::now();
     let mut position = None;
@@ -249,7 +250,7 @@ fn diag(images: &[String]) {
     };
     settings.adopt_cameras(&cameras);
     // Live: the positions calibrated with the camera opened below; images: every position.
-    let calibrations = if images.is_empty() { settings.camera_calibrations(settings.camera_in_use(&cameras)) } else { settings.calibrations.clone() };
+    let calibrations = if images.is_empty() { settings.camera_calibrations(settings.connected_camera_id(&cameras)) } else { settings.calibrations.clone() };
     let down = settings.down_is_book;
     let names = config::position_names(&calibrations);
     let t = Instant::now();
@@ -376,8 +377,8 @@ fn diag(images: &[String]) {
         }
     };
     if images.is_empty() {
-        let name = settings.camera_in_use(&cameras);
-        println!("cameras: {cameras:?}; opening {name:?} ({} calibrated positions)", calibrations.len());
+        let in_use = settings.connected_camera_id(&cameras).unwrap_or("not connected");
+        println!("cameras: {cameras:?}; opening {:?} ({in_use}; {} calibrated positions)", settings.camera_name, calibrations.len());
         let opened = Instant::now();
         let mut cam = camera::Camera::open(&settings.camera_id).expect("open camera");
         let mut f = camera::Frame { width: 0, height: 0, bgra: Vec::new() };

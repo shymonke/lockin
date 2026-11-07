@@ -86,9 +86,13 @@ pub struct Calibration {
     pub book_samples: Vec<FeatureSample>,
     pub away_samples: Vec<FeatureSample>,
     pub version: u32,
-    /// Name of the camera the samples came from: angles, face size and eye widths only compare
-    /// within one camera. Empty in settings saved before cameras were told apart; the selected
-    /// camera claims those (`Settings::adopt_cameras`).
+    /// Device ID (`camera::DeviceInfo::id`, the Media Foundation symbolic link) of the camera the
+    /// samples came from: angles, face size and eye widths only compare within one camera, and
+    /// this is the only thing a position is looked up by. Empty in settings saved before cameras
+    /// were known by ID; `Settings::adopt_cameras` fills it in only where that is unambiguous.
+    pub camera_id: String,
+    /// Friendly name of that camera, for people and diagnostics. In settings saved before IDs it
+    /// was the key (empty before cameras were told apart), so it is kept to adopt those by.
     pub camera: String,
     /// Taken in the calibration tour's leaning-back half.
     pub lean: bool,
@@ -124,6 +128,7 @@ impl Calibration {
             book_samples: book,
             away_samples: away,
             version: CAL_VERSION,
+            camera_id: String::new(),
             camera: String::new(),
             lean,
             map,
@@ -243,8 +248,8 @@ pub struct Settings {
     /// thing it is opened by, so a camera plugged in ahead of it, or another of the same model,
     /// is never used in its place. Empty until a camera is chosen.
     pub camera_id: String,
-    /// Name of the chosen camera: shown while it is unplugged, and what its calibrations are kept
-    /// under (`Calibration::camera`).
+    /// Name of the chosen camera: shown while it is unplugged and stamped on its calibrations for
+    /// people to read (`Calibration::camera`). Never a lookup key: two of one model share it.
     pub camera_name: String,
     pub camera_mode: CameraMode,
     pub check_interval_secs: u32,
@@ -636,19 +641,27 @@ impl Settings {
             c.drop_stale_samples();
         }
         self.calibrations.retain(|c| !c.is_empty());
-        let mut per_camera = std::collections::HashMap::<String, usize>::new();
+        // Positions known by ID count against their camera; ones from before IDs against the name
+        // (or no name) they were saved under. Separate fields, so an ID can't pass for a name.
+        let mut per_camera = std::collections::HashMap::<(String, String), usize>::new();
         self.calibrations.retain(|c| {
-            let n = per_camera.entry(c.camera.clone()).or_default();
+            let name = if c.camera_id.is_empty() { c.camera.clone() } else { String::new() };
+            let n = per_camera.entry((c.camera_id.clone(), name)).or_default();
             *n += 1;
             *n <= MAX_POSITIONS
         });
     }
 
     /// With the device list (`camera::list()`): carry a camera chosen before cameras were known by
-    /// link over to its link, then give calibrations saved before cameras were told apart to the
-    /// camera in use. A chosen camera that isn't connected stays chosen, and unavailable, rather
-    /// than another being used in its place; nothing is re-filed under another camera.
+    /// link over to its link, then file positions saved before IDs under a camera's ID where that
+    /// is unambiguous. A chosen camera that isn't connected stays chosen, and unavailable, rather
+    /// than another being used in its place. Positions that can't be told apart are kept, unused,
+    /// never given to a camera on a guess and never dropped.
     pub fn adopt_cameras(&mut self, cameras: &[crate::camera::DeviceInfo]) {
+        let only_one_named = |name: &str| {
+            let mut named = cameras.iter().filter(|c| c.name == name);
+            named.next().filter(|_| named.next().is_none())
+        };
         if self.camera_id.is_empty() {
             let pick = if self.camera_name.is_empty() {
                 // Nothing chosen by name (first run, or settings from before names): the
@@ -657,26 +670,38 @@ impl Settings {
             } else {
                 // Chosen by name: taken only when exactly one connected camera has it. Two of
                 // one model can't be told apart by it, so neither is guessed at.
-                let mut named = cameras.iter().filter(|c| c.name == self.camera_name);
-                named.next().filter(|_| named.next().is_none())
+                only_one_named(&self.camera_name)
             };
             if let Some(c) = pick {
                 self.select_camera(c);
             }
         }
-        let name = self.camera_in_use(cameras).to_string();
-        if name.is_empty() {
-            return;
-        }
-        let mut count = self.camera_slots(&name).len();
-        self.calibrations.retain_mut(|c| {
-            if !c.camera.is_empty() {
-                return true;
+        // A camera that already has positions under its ID keeps exactly those: older ones are
+        // not mixed in. Positions saved before cameras were told apart (no name) go to the chosen
+        // camera only while it is the one camera connected; ones saved under a name, to the one
+        // connected camera with that name.
+        let owned: std::collections::HashSet<String> = self.calibrations.iter().filter(|c| !c.camera_id.is_empty()).map(|c| c.camera_id.clone()).collect();
+        let sole = match (self.connected_camera_id(cameras), cameras) {
+            (Some(id), [_]) => Some(id.to_owned()),
+            _ => None,
+        };
+        let mut claimed = std::collections::HashMap::<String, usize>::new();
+        for c in self.calibrations.iter_mut().filter(|c| c.camera_id.is_empty()) {
+            let target = if c.camera.is_empty() {
+                sole.clone()
+            } else {
+                only_one_named(&c.camera).map(|d| d.id.clone())
+            };
+            let Some(id) = target.filter(|id| !owned.contains(id)) else { continue };
+            let n = claimed.entry(id.clone()).or_default();
+            if *n < MAX_POSITIONS {
+                *n += 1;
+                if c.camera.is_empty() {
+                    c.camera.clone_from(&self.camera_name);
+                }
+                c.camera_id = id;
             }
-            c.camera = name.clone();
-            count += 1;
-            count <= MAX_POSITIONS
-        });
+        }
     }
 
     /// Use `camera` from now on (the Settings picker).
@@ -685,24 +710,41 @@ impl Settings {
         self.camera_name.clone_from(&camera.name);
     }
 
-    /// The chosen camera's name while it is connected, else empty: its calibrations' key.
-    pub fn camera_in_use(&self, cameras: &[crate::camera::DeviceInfo]) -> &str {
+    /// The chosen camera's ID while it is connected, else `None`: its calibrations' key.
+    pub fn connected_camera_id(&self, cameras: &[crate::camera::DeviceInfo]) -> Option<&str> {
         let connected = !self.camera_id.is_empty() && cameras.iter().any(|c| c.id == self.camera_id);
-        if connected {
-            &self.camera_name
-        } else {
-            ""
+        connected.then_some(self.camera_id.as_str())
+    }
+
+    /// Indices into `calibrations` of the positions calibrated with the camera `camera_id`, in
+    /// stored order. With no camera, none: positions not yet filed under an ID belong to no one.
+    pub fn camera_slots(&self, camera_id: Option<&str>) -> Vec<usize> {
+        let Some(id) = camera_id.filter(|id| !id.is_empty()) else { return Vec::new() };
+        (0..self.calibrations.len()).filter(|&i| self.calibrations[i].camera_id == id).collect()
+    }
+
+    /// The positions calibrated with the camera `camera_id`: what the vision worker and dashboard
+    /// work with.
+    pub fn camera_calibrations(&self, camera_id: Option<&str>) -> Vec<Calibration> {
+        self.calibrations.iter().filter(|c| camera_id.is_some_and(|id| !id.is_empty() && c.camera_id == id)).cloned().collect()
+    }
+
+    /// A calibration tour's positions replace the camera `camera_id`'s (and only its), filed
+    /// under its ID with the chosen camera's name for people to read.
+    pub fn replace_calibrations(&mut self, camera_id: &str, positions: impl IntoIterator<Item = Calibration>) {
+        self.forget_calibrations(camera_id);
+        for mut cal in positions.into_iter().take(MAX_POSITIONS) {
+            cal.camera_id = camera_id.to_owned();
+            cal.camera.clone_from(&self.camera_name);
+            self.calibrations.push(cal);
         }
     }
 
-    /// Indices into `calibrations` of the positions calibrated with `camera`, in stored order.
-    pub fn camera_slots(&self, camera: &str) -> Vec<usize> {
-        (0..self.calibrations.len()).filter(|&i| self.calibrations[i].camera == camera).collect()
-    }
-
-    /// The positions calibrated with `camera`: what the vision worker and dashboard work with.
-    pub fn camera_calibrations(&self, camera: &str) -> Vec<Calibration> {
-        self.calibrations.iter().filter(|c| c.camera == camera).cloned().collect()
+    /// Drop every position of the camera `camera_id`; others, and ones not filed under an ID, stay.
+    pub fn forget_calibrations(&mut self, camera_id: &str) {
+        if !camera_id.is_empty() {
+            self.calibrations.retain(|c| c.camera_id != camera_id);
+        }
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -731,58 +773,147 @@ mod tests {
         assert_eq!(civil_from_days(11_016), "2000-02-29");
     }
 
-    #[test]
-    fn calibrations_follow_their_camera_across_device_order_changes() {
-        use crate::camera::DeviceInfo;
-        let cal = |camera: &str, area: f32| Calibration {
-            screen: Some(Pose { area, ..Default::default() }),
-            camera: camera.into(),
-            ..Default::default()
-        };
-        let dev = |id: &str, name: &str| DeviceInfo { id: id.into(), name: name.into() };
-        let (webcam, camo, laptop) = (dev("usb#webcam", "Webcam"), dev("usb#camo", "Camo"), dev("pci#laptop", "Integrated"));
-        // Saved before cameras were told apart: the camera in use claims them, up to its limit.
-        let mut s = Settings { calibrations: vec![cal("Webcam", 0.05), cal("", 0.08), cal("", 0.03), cal("", 0.02)], ..Default::default() };
-        s.adopt_cameras(&[webcam.clone(), camo.clone()]);
-        assert_eq!((s.camera_id.as_str(), s.camera_name.as_str()), ("usb#webcam", "Webcam"));
-        assert_eq!(s.camera_slots("Webcam").len(), MAX_POSITIONS);
-        assert_eq!(s.calibrations.len(), MAX_POSITIONS);
-        assert!(s.camera_calibrations("Camo").is_empty());
-        // The phone camera chosen, then plugged in ahead of the webcam: it is found by link.
-        s.calibrations.push(cal("Camo", 0.06));
-        s.select_camera(&camo);
-        s.adopt_cameras(&[camo.clone(), webcam.clone()]);
-        assert_eq!(s.camera_in_use(&[camo.clone(), webcam.clone()]), "Camo");
-        assert_eq!(s.camera_in_use(&[webcam.clone(), camo.clone()]), "Camo");
-        // Unplugged, the laptop camera now first: unavailable, the choice and every calibration kept.
-        s.adopt_cameras(&[laptop.clone(), webcam.clone()]);
-        assert_eq!(s.camera_in_use(&[laptop.clone(), webcam.clone()]), "");
-        assert_eq!((s.camera_id.as_str(), s.camera_name.as_str()), ("usb#camo", "Camo"));
-        assert_eq!(s.calibrations.len(), MAX_POSITIONS + 1);
-        assert_eq!(s.camera_in_use(&[webcam.clone(), camo.clone()]), "Camo", "picked again when it comes back");
+    fn cal(camera: &str, area: f32) -> Calibration {
+        Calibration { screen: Some(Pose { area, ..Default::default() }), camera: camera.into(), ..Default::default() }
+    }
+
+    fn areas(cals: &[Calibration]) -> Vec<f32> {
+        cals.iter().map(|c| c.screen.unwrap().area).collect()
+    }
+
+    /// Saved, then loaded the way `Settings::load` does, from a file without `camera_id` fields
+    /// (as written before positions were filed by ID) where `strip_ids`.
+    fn reload(s: &Settings, strip_ids: bool) -> Settings {
+        let mut v = serde_json::to_value(s).unwrap();
+        if strip_ids {
+            for c in v["calibrations"].as_array_mut().unwrap() {
+                c.as_object_mut().unwrap().remove("camera_id");
+            }
+        }
+        let mut s: Settings = serde_json::from_value(v).unwrap();
+        s.migrate();
+        s
     }
 
     #[test]
-    fn two_cameras_of_one_model_are_told_apart_and_never_guessed_between() {
+    fn calibrations_follow_their_camera_id_across_order_changes_and_reconnects() {
+        use crate::camera::DeviceInfo;
+        let dev = |id: &str, name: &str| DeviceInfo { id: id.into(), name: name.into() };
+        let (webcam, camo, laptop) = (dev("usb#webcam", "Webcam"), dev("usb#camo", "Camo"), dev("pci#laptop", "Integrated"));
+        let mut s = Settings::default();
+        s.adopt_cameras(&[webcam.clone(), camo.clone()]);
+        assert_eq!((s.camera_id.as_str(), s.camera_name.as_str()), ("usb#webcam", "Webcam"));
+        s.replace_calibrations("usb#webcam", [cal("", 0.05)]);
+        s.select_camera(&camo);
+        s.replace_calibrations("usb#camo", [cal("", 0.06), cal("", 0.03)]);
+        assert_eq!(s.calibrations[1].camera, "Camo", "the name is kept for people to read");
+        // Plugged in ahead of the webcam: found by ID, with its own positions only.
+        s.adopt_cameras(&[camo.clone(), webcam.clone()]);
+        assert_eq!(s.connected_camera_id(&[camo.clone(), webcam.clone()]), Some("usb#camo"));
+        assert_eq!(areas(&s.camera_calibrations(s.connected_camera_id(&[webcam.clone(), camo.clone()]))), [0.06, 0.03]);
+        // Unplugged, the laptop camera now first, an unclaimed older position on file and the app
+        // restarted: nothing is in use, nothing is re-filed, and the choice is kept.
+        s.calibrations.push(cal("", 0.02));
+        let mut s = reload(&s, false);
+        s.adopt_cameras(&[laptop.clone(), webcam.clone()]);
+        assert_eq!(s.connected_camera_id(&[laptop.clone(), webcam.clone()]), None);
+        assert!(s.camera_calibrations(s.connected_camera_id(&[laptop.clone(), webcam.clone()])).is_empty(), "no other camera's positions, nor unclaimed ones");
+        assert!(s.camera_slots(None).is_empty());
+        assert_eq!((s.camera_id.as_str(), s.camera_name.as_str()), ("usb#camo", "Camo"));
+        assert_eq!(s.calibrations.len(), 4, "every position kept");
+        // Back again after another restart: its own positions.
+        let mut s = reload(&s, false);
+        let back = [webcam.clone(), laptop.clone(), camo.clone()];
+        s.adopt_cameras(&back);
+        assert_eq!(areas(&s.camera_calibrations(s.connected_camera_id(&back))), [0.06, 0.03]);
+        assert_eq!(areas(&s.camera_calibrations(Some("usb#webcam"))), [0.05]);
+        // Forgetting one camera's positions leaves the other's and the unclaimed one.
+        s.forget_calibrations("usb#camo");
+        assert_eq!(areas(&s.calibrations), [0.05, 0.02]);
+        s.forget_calibrations("");
+        assert_eq!(s.calibrations.len(), 2, "no camera forgets nothing");
+    }
+
+    #[test]
+    fn two_cameras_of_one_model_keep_their_own_calibrations() {
         use crate::camera::DeviceInfo;
         let dev = |id: &str| DeviceInfo { id: id.into(), name: "Webcam".into() };
         let (a, b, laptop) = (dev("usb#a"), dev("usb#b"), DeviceInfo { id: "pci#laptop".into(), name: "Integrated".into() });
         let mut s = Settings::default();
         s.select_camera(&b);
-        assert_eq!(s.camera_in_use(&[b.clone(), a.clone()]), "Webcam");
-        assert_eq!(s.camera_in_use(&[a.clone()]), "", "its twin is not used in its place");
+        assert_eq!(s.connected_camera_id(&[b.clone(), a.clone()]), Some("usb#b"));
+        assert_eq!(s.connected_camera_id(&[a.clone()]), None, "its twin is not used in its place");
+        // Each calibrated to the limit: one's tour neither shows in nor replaces the other's.
+        s.select_camera(&a);
+        s.replace_calibrations("usb#a", [cal("", 0.01), cal("", 0.02), cal("", 0.03), cal("", 0.09)]);
+        s.select_camera(&b);
+        s.replace_calibrations("usb#b", [cal("", 0.04), cal("", 0.05), cal("", 0.06)]);
+        let both = [a.clone(), b.clone()];
+        assert_eq!(areas(&s.camera_calibrations(s.connected_camera_id(&both))), [0.04, 0.05, 0.06]);
+        s.select_camera(&a);
+        assert_eq!(areas(&s.camera_calibrations(s.connected_camera_id(&both))), [0.01, 0.02, 0.03], "at most MAX_POSITIONS");
+        s.replace_calibrations("usb#a", [cal("", 0.07)]);
+        // Limits are per camera across a reload, though both share a name.
+        let mut s = reload(&s, false);
+        s.adopt_cameras(&both);
+        assert_eq!(areas(&s.camera_calibrations(Some("usb#a"))), [0.07]);
+        assert_eq!(areas(&s.camera_calibrations(Some("usb#b"))), [0.04, 0.05, 0.06]);
         // Chosen by name only (older settings): with two of that name neither is guessed at, nor
         // the camera at the old position; one of them alone is taken.
         let legacy = || Settings { camera_index: 0, camera_name: "Webcam".into(), ..Default::default() };
         let mut s = legacy();
-        s.adopt_cameras(&[a.clone(), b.clone()]);
-        assert_eq!((s.camera_id.as_str(), s.camera_in_use(&[a.clone(), b.clone()])), ("", ""));
+        s.adopt_cameras(&both);
+        assert_eq!((s.camera_id.as_str(), s.connected_camera_id(&both)), ("", None));
         assert_eq!(s.camera_name, "Webcam", "kept for when it can be told apart");
         let mut s = legacy();
         s.adopt_cameras(&[laptop.clone()]);
-        assert_eq!((s.camera_id.as_str(), s.camera_in_use(&[laptop.clone()])), ("", ""), "the camera now at its old position is not used");
+        assert_eq!((s.camera_id.as_str(), s.connected_camera_id(&[laptop.clone()])), ("", None), "the camera now at its old position is not used");
         s.adopt_cameras(&[laptop.clone(), b.clone()]);
-        assert_eq!((s.camera_id.as_str(), s.camera_in_use(&[laptop, b])), ("usb#b", "Webcam"));
+        assert_eq!((s.camera_id.as_str(), s.connected_camera_id(&[laptop, b])), ("usb#b", Some("usb#b")));
+    }
+
+    #[test]
+    fn positions_saved_by_name_are_filed_by_id_only_when_unambiguous() {
+        use crate::camera::DeviceInfo;
+        let dev = |id: &str, name: &str| DeviceInfo { id: id.into(), name: name.into() };
+        let (a, b, camo) = (dev("usb#a", "Webcam"), dev("usb#b", "Webcam"), dev("usb#camo", "Camo"));
+        let old = Settings { calibrations: vec![cal("Webcam", 0.05), cal("Camo", 0.06), cal("", 0.08), cal("Webcam", 0.03)], ..Default::default() };
+        let all = [a.clone(), b.clone(), camo.clone()];
+        // A file from before IDs, with two cameras of one model and the phone camera connected.
+        let mut s = reload(&old, true);
+        s.select_camera(&a);
+        s.adopt_cameras(&all);
+        assert_eq!(areas(&s.camera_calibrations(Some("usb#camo"))), [0.06], "the one camera with its name");
+        assert!(s.camera_calibrations(s.connected_camera_id(&all)).is_empty(), "two named Webcam: not given to the chosen one");
+        assert!(s.camera_calibrations(Some("usb#b")).is_empty());
+        assert_eq!(s.calibrations.len(), 4, "unclaimed positions are kept");
+        assert_eq!(s.calibrations.iter().filter(|c| c.camera_id.is_empty()).count(), 3);
+        // Saved and loaded again, then adopted again: the same, nothing claimed twice or lost.
+        let mut again = reload(&s, false);
+        again.adopt_cameras(&all);
+        again.adopt_cameras(&all);
+        assert_eq!(serde_json::to_value(&again).unwrap(), serde_json::to_value(&s).unwrap());
+        // Later only `b` has that name connected: it takes both of them.
+        let mut s = again;
+        s.select_camera(&b);
+        s.adopt_cameras(&[b.clone(), camo.clone()]);
+        assert_eq!(areas(&s.camera_calibrations(Some("usb#b"))), [0.05, 0.03]);
+        assert_eq!(s.calibrations[0].camera, "Webcam");
+        // Saved before cameras were told apart (no name): only the one connected camera takes it.
+        let mut s = reload(&Settings { calibrations: vec![cal("", 0.08)], ..Default::default() }, true);
+        s.adopt_cameras(&[a.clone(), camo.clone()]);
+        assert_eq!(s.camera_id, "usb#a");
+        assert!(s.camera_calibrations(Some("usb#a")).is_empty(), "two cameras connected: not guessed");
+        s.adopt_cameras(&[a.clone()]);
+        assert_eq!(areas(&s.camera_calibrations(Some("usb#a"))), [0.08]);
+        assert_eq!(s.calibrations[0].camera, "Webcam");
+        // A camera with positions of its own keeps exactly those.
+        let mut s = reload(&Settings { calibrations: vec![cal("Webcam", 0.05)], ..Default::default() }, true);
+        s.select_camera(&a);
+        s.replace_calibrations("usb#a", [cal("", 0.07)]);
+        s.adopt_cameras(&[a.clone()]);
+        assert_eq!(areas(&s.camera_calibrations(Some("usb#a"))), [0.07]);
+        assert_eq!(s.calibrations.len(), 2, "the older one is kept, unclaimed");
     }
 
     #[test]
