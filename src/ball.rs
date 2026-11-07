@@ -41,6 +41,9 @@ const TURN_NOTE: f32 = 783.99;
 const FLY: f32 = 0.55;
 /// Glide from one spot to the next at the start of a cue.
 const MOVE: f32 = 0.42;
+/// Once a look-away cue runs, the ball glides to the monitor edge on that side and fades out over
+/// this long; it stays hidden for the rest of the cue. `settle` keeps these seconds out of the looks.
+const EXIT: f32 = 0.8;
 /// Time for the OS to apply the final pill size/position before the pill trusts its own position.
 const SETTLE: f32 = 0.2;
 /// Longest the ball keeps asking for a resize the OS does not apply before treating it as refused.
@@ -153,8 +156,16 @@ pub enum Act {
     Turn,
     /// Eyes on the book until the rising chime; the ball dims in the middle.
     Book,
-    /// Eyes around the room, not the desk, until the rising chime; the ball dims.
-    Away,
+    /// Eyes past that side of the screen, into the room, until the rising chime; the ball glides
+    /// off to that edge and disappears first (`path`).
+    Away(Toward),
+}
+
+/// Which way a look-away cue sends the eyes (and the ball).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Toward {
+    Left,
+    Right,
 }
 
 /// What a cue's looks are: calibration keeps them as that target, Check tracking scores them
@@ -234,22 +245,22 @@ pub const TOUR: &[Cue] = &[
     step(Act::Turn, DOTS[0], 3.0, "Turn your head left and right\nKeep your eyes on the ball while your head moves, slowly.", "Head turned, eyes on screen", Expect::Screen).gated(),
     step(Act::Book, DOTS[0], 5.0, "Read your book\nLook at your book. At the next low chime, look at the bottom of the page or where you write. A rising chime calls you back.", "Book", Expect::Book).gated(),
     step(Act::Book, DOTS[0], 4.0, "Now the bottom of the page\nor where you write", "Bottom of the page", Expect::Book),
-    step(Act::Away, DOTS[0], 3.5, "Look to your left\nPast the screen, into the room, until the rising chime.", "Looking left", Expect::Away).gated(),
-    step(Act::Away, DOTS[0], 3.5, "Look to your right\nPast the screen, into the room, until the rising chime.", "Looking right", Expect::Away).gated(),
+    step(Act::Away(Toward::Left), DOTS[0], 3.5 + EXIT, "Look to your left\nPast the screen, into the room, until the rising chime.", "Looking left", Expect::Away).gated(),
+    step(Act::Away(Toward::Right), DOTS[0], 3.5 + EXIT, "Look to your right\nPast the screen, into the room, until the rising chime.", "Looking right", Expect::Away).gated(),
     step(Act::Look, DOTS[0], LOOK, "Lean back, as you do to think\nStay leaned back and follow the ball again.", "Leaning back: centre", Expect::Screen).leaning().gated(),
     step(Act::Look, DOTS[1], LOOK, "", "Leaning back: top edge", Expect::Screen).leaning(),
     step(Act::Look, DOTS[2], LOOK, "", "Leaning back: bottom edge", Expect::Screen).leaning(),
     step(Act::Look, DOTS[3], LOOK, "", "Leaning back: left edge", Expect::Screen).leaning(),
     step(Act::Look, DOTS[4], LOOK, "", "Leaning back: right edge", Expect::Screen).leaning(),
     step(Act::Book, DOTS[0], 5.0, "Still leaning back: read your book\nUntil the rising chime.", "Leaning back: book", Expect::Book).leaning().gated(),
-    step(Act::Away, DOTS[0], 3.0, "Still leaning back: look to your left\nPast the screen, until the rising chime.", "Leaning back: left", Expect::Away).leaning().gated(),
-    step(Act::Away, DOTS[0], 3.0, "Still leaning back: look to your right\nPast the screen, until the rising chime.", "Leaning back: right", Expect::Away).leaning().gated(),
+    step(Act::Away(Toward::Left), DOTS[0], 3.0 + EXIT, "Still leaning back: look to your left\nPast the screen, until the rising chime.", "Leaning back: left", Expect::Away).leaning().gated(),
+    step(Act::Away(Toward::Right), DOTS[0], 3.0 + EXIT, "Still leaning back: look to your right\nPast the screen, until the rising chime.", "Leaning back: right", Expect::Away).leaning().gated(),
     step(Act::Look, CHECK_DOTS[0], CHECK, "Sit as usual: a quick check\nFollow the ball to four new spots.", "Check: upper left", Expect::Screen).checking().gated(),
     step(Act::Look, CHECK_DOTS[1], CHECK, "", "Check: upper right", Expect::Screen).checking(),
     step(Act::Look, CHECK_DOTS[2], CHECK, "", "Check: lower right", Expect::Screen).checking(),
     step(Act::Look, CHECK_DOTS[3], CHECK, "", "Check: lower left", Expect::Screen).checking(),
     step(Act::Book, DOTS[0], 4.0, "Check: read your book\nUntil the rising chime.", "Check: book", Expect::Book).checking().gated(),
-    step(Act::Away, DOTS[0], 3.0, "Check: look to your right\nPast the screen, until the rising chime.", "Check: looking away", Expect::Away).checking().gated(),
+    step(Act::Away(Toward::Right), DOTS[0], 3.0 + EXIT, "Check: look to your right\nPast the screen, until the rising chime.", "Check: looking away", Expect::Away).checking().gated(),
     cue(Act::Look, DOTS[0], 1.5, "Done"),
 ];
 
@@ -274,12 +285,41 @@ pub fn cue_at(script: &[Cue], t: f32) -> Option<(usize, f32)> {
 }
 
 /// Seconds of a labelled cue skipped before its looks count: the ball's glide and the eyes
-/// catching up, and for the book and the room the turn of the head to them.
+/// catching up, for the book the turn of the head to it, and for looking away the ball's whole
+/// exit (`EXIT`) and then the turn of the head into the room.
 pub fn settle(cue: &Cue) -> f32 {
     match cue.act {
-        Act::Book | Act::Away => 1.5,
+        Act::Book => 1.5,
+        Act::Away(_) => EXIT + 1.5,
         _ => 0.9,
     }
+}
+
+/// Where a cue leaves the ball: a look-away cue at the monitor edge on its side.
+fn exit_spot(cue: &Cue) -> [f32; 2] {
+    match cue.act {
+        Act::Away(Toward::Left) => [0.0, cue.at[1]],
+        Act::Away(Toward::Right) => [1.0, cue.at[1]],
+        _ => cue.at,
+    }
+}
+
+/// The ball `in_cue` seconds into cue `i` of `script` (held at a gate, 0): its spot in monitor
+/// fractions, how much of it shows (1 whole, 0 hidden), and whether it glides in from the last
+/// cue's spot. A look-away cue waits at its spot for Continue, then glides to its edge, fading
+/// out over the second half, and stays hidden; the next cue glides back in from that edge.
+fn path(script: &[Cue], i: usize, in_cue: f32) -> ([f32; 2], f32, bool) {
+    let cue = &script[i];
+    // Exactly `a` at 0 and `b` at 1, so a landed ball sits on its target spot.
+    let mix = |a: [f32; 2], b: [f32; 2], k: f32| [a[0] * (1.0 - k) + b[0] * k, a[1] * (1.0 - k) + b[1] * k];
+    if let Act::Away(_) = cue.act {
+        let k = in_cue / EXIT;
+        return (mix(cue.at, exit_spot(cue), glide(k)), 1.0 - glide(2.0 * k - 1.0), false);
+    }
+    let from = if i == 0 { cue.at } else { exit_spot(&script[i - 1]) };
+    // A gated cue's ball is already at its spot while the card is read.
+    let moves = from != cue.at && !cue.gate;
+    (if moves { mix(from, cue.at, glide(in_cue / MOVE)) } else { cue.at }, 1.0, moves)
 }
 
 /// The tour's one clock, shared by the ball (what it shows) and the vision worker (which cue each
@@ -584,14 +624,14 @@ impl Ball {
     /// book or away cue), the falling pair for those cues, the turn note for the head turn.
     fn sounds(&self, i: usize, out: &mut Vec<Step>) {
         let cue = &self.script[i];
-        let after_dim = i > 0 && matches!(self.script[i - 1].act, Act::Book | Act::Away);
+        let after_dim = i > 0 && matches!(self.script[i - 1].act, Act::Book | Act::Away(_));
         match cue.act {
             Act::Look if after_dim => out.extend(FROM_BOOK.map(Step::Note)),
             Act::Look => {
                 let n = self.script[..i].iter().filter(|c| c.act == Act::Look).count();
                 out.push(Step::Note(NOTES[n % NOTES.len()]));
             }
-            Act::Book | Act::Away => out.extend(TO_BOOK.map(Step::Note)),
+            Act::Book | Act::Away(_) => out.extend(TO_BOOK.map(Step::Note)),
             Act::Turn => out.push(Step::Note(TURN_NOTE)),
             Act::Nod => {}
         }
@@ -733,31 +773,31 @@ impl Ball {
                 match cue_at(self.script, now).filter(|_| !self.done_sampling) {
                     Some((i, in_cue)) => {
                         let cue = self.script[i];
-                        let to = self.spot(cue.at);
-                        let from = if i == 0 { to } else { self.spot(self.script[i - 1].at) };
-                        // A gated cue's ball is already at its spot while the card is read.
-                        let moves = from != to && !cue.gate;
-                        let center = if moves { lerp(from, to, glide(in_cue / MOVE)) } else { to };
+                        let (at, show, moves) = path(self.script, i, in_cue);
+                        let center = self.spot(at);
+                        // Running, a look-away cue's ball leaves for its edge with no caption.
+                        let away = !waiting && matches!(cue.act, Act::Away(_));
                         // Sounds and the pulse land with the ball, once the user has continued.
                         let landed = in_cue - if moves { MOVE } else { 0.0 };
                         if !waiting && landed >= 0.0 && self.cued != Some(i) {
                             self.cued = Some(i);
                             self.sounds(i, &mut out);
                         }
-                        let resting = matches!(cue.act, Act::Nod | Act::Turn | Act::Book | Act::Away);
+                        let resting = matches!(cue.act, Act::Nod | Act::Turn | Act::Book);
                         let pulse = (!waiting && cue.act == Act::Look && landed >= 0.0).then_some(landed).unwrap_or(f32::INFINITY);
                         let labelled = self.script.iter().filter(|c| c.expect.is_some()).count();
                         let step = self.script[..=i].iter().filter(|c| c.expect.is_some()).count().max(1);
                         let look = Look {
                             since_pulse: pulse,
                             breathe: (resting || waiting).then_some(breathe),
-                            dim: !waiting && matches!(cue.act, Act::Book | Act::Away),
-                            say: cue.say,
+                            dim: !waiting && cue.act == Act::Book,
+                            show,
+                            say: if away { "" } else { cue.say },
                             turn: (!waiting && cue.act == Act::Turn).then(|| (in_cue * std::f32::consts::PI).sin()),
                             act: Some(cue.act),
                             lean: cue.lean,
                             step: Some((step.min(labelled), labelled)),
-                            name: cue.name,
+                            name: if away { "" } else { cue.name },
                             gate: waiting,
                             proceed: true,
                         };
@@ -801,14 +841,18 @@ impl Ball {
     /// arrows, and the instruction card or a caption, kept within `area`. Returns the card while
     /// one is shown.
     fn draw(&self, p: &egui::Painter, c: Pos2, inward: Vec2, area: Rect, look: Look) -> Option<Card> {
+        if look.show <= 0.0 {
+            // Gone for the look away: nothing at all on screen.
+            return None;
+        }
         let since_pulse = look.since_pulse;
         let thump = if since_pulse < 0.3 { (1.0 - (since_pulse / 0.3 - 0.4).abs() / 0.6).max(0.0) } else { 0.0 };
         let halo = 6.0 + 4.0 * thump.max(look.breathe.unwrap_or(0.0));
         let halo_alpha = 0.2 + 0.1 * thump;
-        let tone = if look.dim { theme::GAZE.gamma_multiply(0.45) } else { theme::GAZE };
+        let tone = if look.dim { theme::GAZE.gamma_multiply(0.45) } else { theme::GAZE }.gamma_multiply(look.show);
         p.circle_filled(c, R + halo, tone.gamma_multiply(halo_alpha));
         p.circle_filled(c, R, tone);
-        p.circle_stroke(c, R + 0.5, Stroke::new(1.0, Color32::from_black_alpha(150)));
+        p.circle_stroke(c, R + 0.5, Stroke::new(1.0, Color32::from_black_alpha(150).gamma_multiply(look.show)));
         if since_pulse < 0.6 {
             let k = since_pulse / 0.6;
             let ring = (R + 6.0) * (1.0 + 1.6 * k);
@@ -980,8 +1024,8 @@ fn direction_mark(p: &egui::Painter, c: Pos2, r: f32, look: &Look) {
             arrow(c, c + vec2(a, 0.0));
         }
         Some(Act::Book) => arrow(c - vec2(0.0, a), c + vec2(0.0, a)),
-        Some(Act::Away) if look.say.contains("right") => arrow(c - vec2(a, 0.0), c + vec2(a, 0.0)),
-        Some(Act::Away) => arrow(c + vec2(a, 0.0), c - vec2(a, 0.0)),
+        Some(Act::Away(Toward::Right)) => arrow(c - vec2(a, 0.0), c + vec2(a, 0.0)),
+        Some(Act::Away(Toward::Left)) => arrow(c + vec2(a, 0.0), c - vec2(a, 0.0)),
         _ => {
             p.circle_stroke(c, a, s);
             p.circle_filled(c, 4.0, theme::GAZE);
@@ -996,8 +1040,10 @@ struct Look {
     since_pulse: f32,
     /// Slow breathing while resting, 0..1.
     breathe: Option<f32>,
-    /// Book or away cue: the eyes are elsewhere.
+    /// Book cue: the eyes are elsewhere.
     dim: bool,
+    /// How much of the ball shows: 1 whole, fading out to 0 (hidden) as it leaves for a look away.
+    show: f32,
     say: &'static str,
     /// Head-turn arrows' swing, -1..1.
     turn: Option<f32>,
@@ -1015,7 +1061,7 @@ struct Look {
 
 impl Look {
     fn plain() -> Look {
-        Look { since_pulse: f32::INFINITY, breathe: None, dim: false, say: "", turn: None, act: None, lean: false, step: None, name: "", gate: false, proceed: true }
+        Look { since_pulse: f32::INFINITY, breathe: None, dim: false, show: 1.0, say: "", turn: None, act: None, lean: false, step: None, name: "", gate: false, proceed: true }
     }
 }
 
@@ -1072,6 +1118,91 @@ mod tests {
         clock.cancel();
         assert!(clock.cancelled() && !clock.waiting_at(at(200.0)));
         assert_eq!(clock.now_at(at(300.0)), clock.now_at(at(200.0)));
+    }
+
+    #[test]
+    fn looking_away_the_ball_leaves_for_that_edge_and_is_gone_before_any_look_counts() {
+        let mut start = 0.0;
+        let mut sides = Vec::new();
+        for (i, c) in TOUR.iter().enumerate() {
+            let Act::Away(toward) = c.act else {
+                start += c.secs;
+                continue;
+            };
+            sides.push((toward, c.lean, c.check));
+            let edge = if toward == Toward::Left { 0.0 } else { 1.0 };
+            assert!(c.gate, "{}: the card is read with the ball in place", c.name);
+            // Held at the gate (and the moment Continue is pressed): whole, at its spot.
+            assert_eq!(path(TOUR, i, 0.0), (c.at, 1.0, false), "{}", c.name);
+            // Gliding off: towards the asked side only, still visible.
+            let (mid, show, _) = path(TOUR, i, EXIT / 2.0);
+            assert!((mid[0] - c.at[0]) * (edge - c.at[0]) > 0.0 && (mid[1] - c.at[1]).abs() < 1e-6 && show > 0.0, "{}: {mid:?} {show}", c.name);
+            // At the edge and gone, and still gone at the first counted look and to the cue's end.
+            for t in [EXIT, settle(c), c.secs - 1e-3] {
+                let (at, show, _) = path(TOUR, i, t);
+                assert_eq!((at, show), ([edge, c.at[1]], 0.0), "{} at {t}", c.name);
+            }
+            // No look from the exit or the head's turn is kept or scored; after it, all are.
+            let mut t = 0.0;
+            while t < settle(c) - 1e-3 {
+                assert!(crate::vision::labelled_at(TOUR, start + t).is_none(), "{} at {t}", c.name);
+                t += 0.05;
+            }
+            assert_eq!(crate::vision::labelled_at(TOUR, start + settle(c) + 1e-3).map(|l| l.name), Some(c.name));
+            assert!(c.secs - settle(c) >= 1.5 - 1e-4, "{}: away looks kept as before", c.name);
+            // The next cue brings the ball back: at its spot behind a card, else gliding in from the edge.
+            let n = &TOUR[i + 1];
+            let back = path(TOUR, i + 1, 0.0);
+            if n.gate {
+                assert_eq!(back, (n.at, 1.0, false), "{}", n.name);
+            } else {
+                assert_eq!(back, ([edge, c.at[1]], 1.0, true), "{}", n.say);
+            }
+            if !matches!(n.act, Act::Away(_)) {
+                assert_eq!(path(TOUR, i + 1, MOVE), (n.at, 1.0, back.2), "{}", n.name);
+            }
+            start += c.secs;
+        }
+        let (l, r) = (Toward::Left, Toward::Right);
+        assert_eq!(sides, [(l, false, false), (r, false, false), (l, true, false), (r, true, false), (r, false, true)]);
+        // Every screen target is still sampled exactly where it was, the ball whole on it.
+        for (i, c) in TOUR.iter().enumerate().filter(|(_, c)| c.expect == Some(Expect::Screen)) {
+            assert_eq!(path(TOUR, i, settle(c)), (c.at, 1.0, path(TOUR, i, 0.0).2), "{}", c.name);
+        }
+    }
+
+    #[test]
+    fn a_look_away_waits_for_continue_with_the_ball_shown_then_hides_on_the_shared_clock() {
+        let i = TOUR.iter().position(|c| c.act == Act::Away(Toward::Left)).unwrap();
+        let start: f32 = TOUR[..i].iter().map(|c| c.secs).sum();
+        let clock = TourClock::new(TOUR);
+        let t0 = Instant::now();
+        let at = |s: f32| t0 + Duration::from_secs_f32(s);
+        assert!(clock.start_at(at(0.0)));
+        // Continue through every earlier activity, a long read at each.
+        let mut s = 0.0;
+        loop {
+            s += 1000.0;
+            if (clock.now_at(at(s)) - start).abs() < 1e-3 {
+                break;
+            }
+            clock.proceed_at(at(s));
+        }
+        // Reading the card: the clock holds, the ball stays whole at its spot, nothing counts.
+        assert!(clock.waiting_at(at(s + 30.0)));
+        let (j, in_cue) = cue_at(TOUR, clock.now_at(at(s + 30.0))).unwrap();
+        assert_eq!(j, i);
+        assert_eq!(path(TOUR, j, in_cue).1, 1.0);
+        assert!(crate::vision::labelled_at(TOUR, clock.now_at(at(s + 30.0))).is_none());
+        clock.proceed_at(at(s + 30.0));
+        // The worker's clock and the ball's agree: hidden by the time the first look counts.
+        let first = at(s + 30.0 + settle(&TOUR[i]) + 0.01);
+        let (j, in_cue) = cue_at(TOUR, clock.now_at(first)).unwrap();
+        assert_eq!((j, path(TOUR, j, in_cue).1), (i, 0.0));
+        assert!(crate::vision::labelled_at(TOUR, clock.now_at(first)).is_some());
+        // Stopped mid look away: the clock stands still and the tour ends.
+        clock.cancel();
+        assert!(clock.cancelled() && !clock.waiting_at(at(s + 100.0)));
     }
 
     #[test]

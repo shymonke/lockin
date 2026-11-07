@@ -2165,13 +2165,13 @@ mod tests {
     }
 
     fn report_script() -> [crate::ball::Cue; 4] {
-        use crate::ball::{Act, Cue, Expect};
+        use crate::ball::{Act, Cue, Expect, Toward};
         let cue = |act, secs, name, expect| Cue { act, at: [0.5, 0.5], secs, say: "", name, expect, lean: false, check: false, gate: false };
         [
             cue(Act::Look, 3.0, "Centre", Some(Expect::Screen)),
             cue(Act::Look, 1.0, "", None),
             cue(Act::Book, 4.0, "Book", Some(Expect::Book)),
-            cue(Act::Away, 3.0, "Looking away", Some(Expect::Away)),
+            cue(Act::Away(Toward::Right), 3.8, "Looking away", Some(Expect::Away)),
         ]
     }
 
@@ -2194,10 +2194,12 @@ mod tests {
             look(5.0, Some(Gaze::Screen)),
             look(6.0, Some(Gaze::Book)),
             look(7.5, Some(Gaze::Away)),
-            // Turning away; then one away look and one that stayed on the book.
+            // The ball leaving for the edge, the head turning away: not scored; then one away
+            // look and one that stayed on the book.
             look(8.5, Some(Gaze::Book)),
-            look(9.6, Some(Gaze::Away)),
-            look(10.5, Some(Gaze::Book)),
+            look(8.0 + crate::ball::settle(&report_script()[3]) - 0.05, Some(Gaze::Book)),
+            look(8.0 + crate::ball::settle(&report_script()[3]) + 0.05, Some(Gaze::Away)),
+            look(11.5, Some(Gaze::Book)),
         ];
         let r = check_report(&report_script(), &looks);
         assert_eq!(r.len(), 3);

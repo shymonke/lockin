@@ -8,9 +8,9 @@
 - `36169bc`: preserve unreadable settings and report save failures; 120 tests passed.
 - `3c78b3a`: timer-strip reflow and concise, bounded popups; 122 tests/build passed; pending user's visual check, do not revisit unless reported.
 - `4dbb0c7`: calibrations isolated by camera device ID; conservative legacy migration; parent 123 tests/build passed.
+- `d0db21f`: calibration cards/captions constrained to screen/window bounds; parent 125 tests/build passed.
 
 ## Queue
-2. Calibration instruction card/caption text clamped inside the screen.
 3. Left/right look-away: ball moves toward that edge, disappears BEFORE capture.
 4. Screen-perimeter gradient animation plus pill/ball gradient glows (one package).
 5. Selectable colour themes across the whole UI, pill and ball.

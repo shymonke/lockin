@@ -155,13 +155,16 @@ flowchart LR
      the ball. The head tip and turn measure how far your eyes turn back while your head moves
      (the vertical and horizontal "eye gains").
   2. At a low chime, read your book, then look at the bottom of the page or where you write; at the
-     next one, look to your left past the screen, then to your right. A rising chime calls you back.
+     next one, look to your left past the screen, then to your right. After Continue the ball
+     glides off to that side's monitor edge, fades out and stays hidden while you look away; it
+     comes back for the next step. A rising chime calls you back.
   3. Leaning back as you do to think: the middle and the four edges, the book, left and right.
   4. Sitting as usual again, the check: four spots the tour didn't learn from, the book and one
      look away.
 
   Each step's looks become that target's samples, minus the first moments while the eyes land
-  (0.9 s, 1.5 s for the book and looking away). Skipped too: blinks, eyes too small in the picture,
+  (0.9 s, 1.5 s for the book; for looking away the ball's 0.8 s exit plus 1.5 s, each look-away
+  step 0.8 s longer so as many looks count). Skipped too: blinks, eyes too small in the picture,
   frames without a face, an iris the mesh lost at the eye's corner (or the two eyes pointing far
   apart), frames whose tracking quality is under 65 % (too dark, washed out, blurry, face partly
   hidden, jittery, or several milder problems together), and looks where the eyes were still
