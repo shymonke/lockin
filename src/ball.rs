@@ -8,10 +8,13 @@
 //!
 //! During the tour the pill window grows to a large click-through square that follows the ball.
 //! The ball is drawn in screen coordinates against the window's actual position, so it stays put
-//! on screen even when a move and a resize land a frame apart. Around each resize the window draws
-//! nothing until the OS has applied the new size (a frame or two): Windows shows the last picture
-//! stretched to the new size for a frame, which was the flash of a huge smeared pill when
-//! calibration began.
+//! on screen even when a move and a resize land a frame apart. Each resize is applied by the OS
+//! right away (`set_geometry`), before the frame that asked is painted: eframe queues viewport
+//! commands until after the frame is shown, so a commanded resize showed the last picture
+//! stretched to the new size (a huge smeared pill), and drawing nothing instead left a blank.
+//! Every frame draws the pill or ball at its place on screen, whatever size the window has.
+//! A size the OS does not apply is refused explicitly: the tour is given up before it starts, and
+//! on the way home the pill unfolds in the window as it is.
 //!
 //! Each new activity holds the tour (`TourClock`) with an instruction card beside the ball until
 //! the user presses Space or clicks Continue; only the card then takes the mouse (the window's
@@ -40,8 +43,10 @@ const FLY: f32 = 0.55;
 const MOVE: f32 = 0.42;
 /// Time for the OS to apply the final pill size/position before the pill trusts its own position.
 const SETTLE: f32 = 0.2;
-/// Longest wait for the OS to apply a resize before drawing anyway.
+/// Longest the ball keeps asking for a resize the OS does not apply before treating it as refused.
 const RESIZE_MAX: f32 = 0.35;
+/// What the app reports when the window cannot grow to hold the tour.
+pub const RESIZE_REFUSED: &str = "The window couldn't grow to show the calibration ball; nothing was changed. Try again.";
 /// Longest wait in the middle for the worker's result (camera gone) before flying home anyway.
 const HOLD_MAX: f32 = 6.0;
 const R: f32 = 11.0;
@@ -69,6 +74,70 @@ fn startup_abandon(stopped: bool, waited: f32) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// How a Grow or Shrink resize went this frame.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Resize {
+    /// The OS applied the asked geometry.
+    Done,
+    /// Not applied yet; ask again next frame.
+    Retry,
+    /// Still not applied after `RESIZE_MAX`: refused, never taken as applied.
+    Refused,
+}
+
+fn resize_outcome(applied: bool, waited: f32) -> Resize {
+    if applied {
+        Resize::Done
+    } else if waited >= RESIZE_MAX {
+        Resize::Refused
+    } else {
+        Resize::Retry
+    }
+}
+
+/// A window's outer top-left, client top-left and client size, in physical pixels.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Geo {
+    outer: (i32, i32),
+    client: (i32, i32),
+    size: (i32, i32),
+}
+
+impl Geo {
+    /// The window has its outer top-left at `outer` and a `size` client area (a pixel of rounding
+    /// either way).
+    fn fits(self, outer: (i32, i32), size: (i32, i32)) -> bool {
+        let near = |a: (i32, i32), b: (i32, i32)| (a.0 - b.0).abs() <= 1 && (a.1 - b.1).abs() <= 1;
+        near(self.outer, outer) && near(self.size, size)
+    }
+}
+
+/// Move the window's outer top-left to `outer` and size its client area to `size` (physical
+/// pixels) now, then read back what the OS applied; `None` if the window can't be queried.
+fn set_geometry(hwnd: isize, outer: (i32, i32), size: (i32, i32)) -> Option<Geo> {
+    use windows::Win32::Foundation::{HWND, POINT, RECT};
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER};
+    let h = HWND(hwnd as *mut _);
+    let read = || -> Option<(RECT, RECT, POINT)> {
+        let (mut w, mut c, mut o) = (RECT::default(), RECT::default(), POINT::default());
+        // SAFETY: queries on this process's window with stack out-parameters.
+        unsafe {
+            GetWindowRect(h, &mut w).ok()?;
+            GetClientRect(h, &mut c).ok()?;
+            ClientToScreen(h, &mut o).as_bool().then_some(())?;
+        }
+        Some((w, c, o))
+    };
+    let (w, c, _) = read()?;
+    // Any frame around the client area (none on the borderless pill) keeps its thickness.
+    let edge = ((w.right - w.left) - (c.right - c.left), (w.bottom - w.top) - (c.bottom - c.top));
+    // SAFETY: as above; a refusal shows in the read-back.
+    let _ = unsafe { SetWindowPos(h, None, outer.0, outer.1, size.0 + edge.0, size.1 + edge.1, SWP_NOZORDER | SWP_NOACTIVATE) };
+    let (w, c, o) = read()?;
+    Some(Geo { outer: (w.left, w.top), client: (o.x, o.y), size: (c.right - c.left, c.bottom - c.top) })
 }
 
 /// What a cue asks of the user.
@@ -321,7 +390,7 @@ impl TourClock {
 enum Stage {
     /// Pill folding into the ball.
     Fold,
-    /// Window growing to the ball window; nothing drawn until the OS has applied it.
+    /// Window growing to the ball window around the folded ball, which stays drawn.
     Grow,
     /// Ball flying from the pill to the first spot.
     Out,
@@ -335,7 +404,7 @@ enum Stage {
     Hold,
     /// Flying back to where the pill lives.
     Home,
-    /// Window shrinking back to the pill; nothing drawn until applied.
+    /// Window shrinking back to the pill around the ball, which stays drawn.
     Shrink,
     /// Ball unfolding into the pill.
     Unfold,
@@ -362,8 +431,9 @@ pub struct Ball {
     done_sampling: bool,
     /// The worker started its tour clock.
     started: bool,
-    /// The resize for the current Grow/Shrink stage has been asked for.
-    resize_sent: bool,
+    /// The window's client area on screen (points) as the OS applied it this frame, when this
+    /// frame resized it: egui only learns the new geometry next frame.
+    client: Option<Rect>,
     clock: Arc<TourClock>,
     /// The instruction card takes the mouse (window not click-through, hit region on the card).
     input: Option<Rect>,
@@ -428,7 +498,7 @@ impl Ball {
             cued: None,
             done_sampling: false,
             started: false,
-            resize_sent: false,
+            client: None,
             clock: TourClock::new(script),
             input: None,
         }
@@ -477,23 +547,6 @@ impl Ball {
     fn go(&mut self, stage: Stage) {
         self.stage = stage;
         self.since = Instant::now();
-        self.resize_sent = false;
-    }
-
-    /// Grow or Shrink: ask once for `size` at `pos`, then report whether the OS has applied it
-    /// (or the wait ran out). The frame that asks and those that wait draw nothing.
-    fn resized(&mut self, ui: &Ui, size: Vec2, pos: Pos2) -> bool {
-        let ctx = ui.ctx();
-        if !self.resize_sent {
-            self.resize_sent = true;
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
-            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
-            return false;
-        }
-        let (inner, outer) = ctx.input(|i| (i.viewport().inner_rect, i.viewport().outer_rect));
-        let applied = inner.is_some_and(|r| (r.width() - size.x).abs() <= 1.5 && (r.height() - size.y).abs() <= 1.5)
-            && outer.is_some_and(|r| (r.min - pos).length() <= 2.0);
-        applied || self.since.elapsed().as_secs_f32() >= RESIZE_MAX
     }
 
     /// Move the ball window over screen point `c` and draw the ball there.
@@ -505,8 +558,23 @@ impl Ball {
     /// Screen point (points) → this frame's local coordinates, using where the OS has the window now.
     fn local(&self, ui: &Ui, screen: Pos2) -> Pos2 {
         // Painter coordinates are relative to the client area, so use its origin, not the frame's.
-        let at = ui.ctx().input(|i| i.viewport().inner_rect.map(|r| r.min)).unwrap_or(self.home);
+        let at = self.client.map(|r| r.min).or_else(|| ui.ctx().input(|i| i.viewport().inner_rect.map(|r| r.min))).unwrap_or(self.home);
         ui.max_rect().min + (screen - at)
+    }
+
+    /// Grow or Shrink: put the window's outer top-left at `pos` with a `size` client area
+    /// (points) now, before this frame is painted, and say whether the OS applied it. `waited`
+    /// is the time since the stage began.
+    fn resize(&mut self, ui: &Ui, hwnd: isize, size: Vec2, pos: Pos2, waited: f32) -> Resize {
+        let ppp = ui.ctx().pixels_per_point();
+        let px = |v: f32| (v * ppp).round() as i32;
+        let (outer, want) = ((px(pos.x), px(pos.y)), (px(size.x), px(size.y)));
+        let got = if hwnd != 0 { set_geometry(hwnd, outer, want) } else { None };
+        if let Some(g) = got {
+            let pt = |v: i32| v as f32 / ppp;
+            self.client = Some(Rect::from_min_size(pos2(pt(g.client.0), pt(g.client.1)), vec2(pt(g.size.0), pt(g.size.1))));
+        }
+        resize_outcome(got.is_some_and(|g| g.fits(outer, want)), waited)
     }
 
     /// Entry sounds for cue `i`: a note when the ball lands on a spot (the rising pair after a
@@ -564,6 +632,7 @@ impl Ball {
         ctx.request_repaint();
         let t = self.since.elapsed().as_secs_f32();
         let mut out = Vec::new();
+        self.client = None;
         let p = ui.painter().clone();
         let breathe = (t * std::f32::consts::PI).sin().abs();
         match self.stage {
@@ -584,31 +653,43 @@ impl Ball {
                     _ => {}
                 }
             }
-            Stage::Grow => {
-                if self.resized(ui, Vec2::splat(BALL_WIN), self.home_ball() - Vec2::splat(BALL_WIN / 2.0)) {
-                    self.go(Stage::Out);
-                    self.show_at(ui, &p, self.home_ball(), Look::plain());
-                }
-            }
-            Stage::Shrink => {
-                if self.resized(ui, pill, self.home) {
-                    self.go(Stage::Unfold);
-                    let full = Rect::from_min_size(self.local(ui, self.home), pill).shrink(2.0);
-                    morph(&p, full, self.local(ui, self.home_ball()), 1.0, self.fill, theme::GAZE, self.edge, R);
+            Stage::Grow | Stage::Shrink => {
+                let grow = self.stage == Stage::Grow;
+                let (size, pos) = if grow { (Vec2::splat(BALL_WIN), self.home_ball() - Vec2::splat(BALL_WIN / 2.0)) } else { (pill, self.home) };
+                let outcome = self.resize(ui, hwnd, size, pos, t);
+                // egui still lays out for the old size this frame; the paint uses the new one.
+                let p = match self.client {
+                    Some(c) => p.with_clip_rect(Rect::from_min_size(ui.max_rect().min, c.size())),
+                    None => p,
+                };
+                // The closed ball where the pill folds, whatever size the window has right now.
+                let full = Rect::from_min_size(self.local(ui, self.home), pill).shrink(2.0);
+                morph(&p, full, self.local(ui, self.home_ball()), 1.0, self.fill, theme::GAZE, self.edge, R);
+                match outcome {
+                    Resize::Retry => {}
+                    Resize::Done => self.go(if grow { Stage::Out } else { Stage::Unfold }),
+                    Resize::Refused if grow => {
+                        // The tour can't be shown: give it up and go back to the pill.
+                        out.push(self.abandon(RESIZE_REFUSED));
+                        self.go(Stage::Shrink);
+                    }
+                    Resize::Refused => {
+                        // Unfold in the window as the OS left it; the pill stays where it was.
+                        eprintln!("ball: pill size {size:?} at {pos:?} refused; got {:?}", self.client);
+                        self.go(Stage::Unfold);
+                    }
                 }
             }
             Stage::Out | Stage::Home => {
                 let (from, to) = if self.stage == Stage::Out { (self.home_ball(), self.first()) } else { (self.last(), self.home_ball()) };
-                let k = glide(t / FLY);
-                if self.stage == Stage::Home && t >= FLY {
-                    // Nothing drawn from here until the pill is back: see `Stage::Shrink`.
-                    self.go(Stage::Shrink);
-                } else {
-                    self.show_at(ui, &p, lerp(from, to, k), Look::plain());
-                    if self.stage == Stage::Out && t >= FLY {
+                self.show_at(ui, &p, lerp(from, to, glide(t / FLY)), Look::plain());
+                if t >= FLY {
+                    if self.stage == Stage::Out {
                         // The worker's preflight decides when the tour can start (or gives up).
                         out.push(Step::StartSampling);
                         self.go(Stage::Starting);
+                    } else {
+                        self.go(Stage::Shrink);
                     }
                 }
             }
@@ -940,6 +1021,20 @@ mod tests {
         assert!(!clock.waiting_at(at(2.0)), "no instruction comes up");
         clock.proceed_at(at(3.0));
         assert_eq!(clock.now_at(at(60.0)), 0.0, "the script never moves");
+    }
+
+    #[test]
+    fn a_resize_counts_only_once_the_os_applied_it_and_a_refusal_is_never_taken_as_applied() {
+        let geo = Geo { outer: (100, 200), client: (100, 200), size: (800, 800) };
+        let ask = |outer, size, waited| resize_outcome(geo.fits(outer, size), waited);
+        // Applied, give or take a pixel of rounding, on the very frame that asked.
+        assert_eq!(ask((100, 200), (800, 800), 0.0), Resize::Done);
+        assert_eq!(ask((101, 199), (799, 801), 0.0), Resize::Done);
+        // Not the asked size or place: asked again, then refused, however long it waits.
+        assert_eq!(ask((100, 200), (1000, 1000), 0.0), Resize::Retry);
+        assert_eq!(ask((100, 200), (1000, 1000), RESIZE_MAX - 0.01), Resize::Retry);
+        assert_eq!(ask((100, 200), (1000, 1000), RESIZE_MAX), Resize::Refused);
+        assert_eq!(ask((300, 200), (800, 800), 60.0), Resize::Refused);
     }
 
     #[test]
