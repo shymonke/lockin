@@ -667,8 +667,9 @@ pub enum Cmd {
     /// Preview overlay carries the whole face mesh (`true`) or only the eyes.
     SetPreviewMesh(bool),
     /// A ball script started with the ball's (see `TourKind`).
-    /// The tour's clock is the ball's, so both run (and hold for instructions) together.
-    Tour { camera: u32, kind: TourKind, clock: std::sync::Arc<crate::ball::TourClock> },
+    /// The tour's clock is the ball's, so both run (and hold for instructions) together. `tour`
+    /// comes back on every message about it, so one the app has given up on is told apart.
+    Tour { tour: u64, camera: u32, kind: TourKind, clock: std::sync::Arc<crate::ball::TourClock> },
     Quit,
 }
 
@@ -721,18 +722,19 @@ pub enum Msg {
         l1_ms: f32,
         l2: Option<(Objects, f32)>,
     },
-    /// Calibration tour finished.
-    Calibrated(Result<Toured, String>),
+    /// Calibration tour `.0` finished.
+    Calibrated(u64, Result<Toured, String>),
     /// Check tracking finished: one entry per labelled cue of `ball::TOUR`.
     Checked {
+        tour: u64,
         steps: Vec<CheckStep>,
         error: Option<String>,
     },
-    /// Focus-block re-centring finished.
-    Anchored(Result<Anchor, String>),
-    /// The tour's clock starts now (camera open, its preflight passed): the ball starts its
+    /// Focus-block re-centring `.0` finished.
+    Anchored(u64, Result<Anchor, String>),
+    /// Tour `.0`'s clock starts now (camera open, its preflight passed): the ball starts its
     /// cues on this, so they and the labels share one clock.
-    TourStarted,
+    TourStarted(u64),
     Error(String),
 }
 
@@ -1188,28 +1190,41 @@ impl Preflight {
     /// One frame read at `at`: `Some(Some(i))` problem `i` (resets the run), `Some(None)` a good
     /// frame, `None` a blink (says nothing about the camera; neither counts nor resets). `Some`
     /// once the preflight is over: `need` good frames in a row, the user stopped, or `deadline`
-    /// passed, with the advice for the commonest problem.
+    /// passed, with the advice for the commonest problem. A frame judged at or after `deadline`
+    /// is too late to pass it, even one that completes the run.
     fn judge(&mut self, issue: Option<Option<usize>>, cancelled: bool, at: Instant) -> Option<Result<(), &'static str>> {
         if cancelled {
             return Some(Err(TOUR_STOPPED));
         }
         match issue {
-            Some(None) => {
-                self.good += 1;
-                if self.good >= self.need {
-                    return Some(Ok(()));
-                }
-            }
+            Some(None) => self.good += 1,
             Some(Some(i)) => {
                 self.why[i] += 1;
                 self.good = 0;
             }
             None => self.why[BLINKS] += 1,
         }
-        (at >= self.deadline).then(|| {
+        if at >= self.deadline {
             let worst = (0..self.why.len()).max_by_key(|&i| self.why[i]).unwrap_or(0);
-            Err(PREFLIGHT_ADVICE[worst])
-        })
+            return Some(Err(PREFLIGHT_ADVICE[worst]));
+        }
+        (self.good >= self.need).then_some(Ok(()))
+    }
+}
+
+/// What a tour whose camera and models were not ready by its preflight deadline says.
+const STARTUP_SLOW: &str = "The camera took too long to start; close other apps using it, then try again.";
+
+/// Whether a tour may go on to its next expensive step (opening the camera, loading models,
+/// capturing): not once the user stopped it (a tour still queued behind other work included),
+/// nor once its startup deadline has passed.
+fn startup_gate(cancelled: bool, deadline: Instant, at: Instant) -> Result<(), &'static str> {
+    if cancelled {
+        Err(TOUR_STOPPED)
+    } else if at >= deadline {
+        Err(STARTUP_SLOW)
+    } else {
+        Ok(())
     }
 }
 
@@ -1546,18 +1561,15 @@ impl Worker {
 
     /// Before a ball script's clock starts: `need` frames in a row with one face and both eyes,
     /// eyes wide enough to read, the face neither too dark nor washed out, and frames arriving
-    /// steadily. Gives up after `wait` naming the commonest problem (an empty chair included), or
+    /// steadily. Gives up at `deadline` naming the commonest problem (an empty chair included), or
     /// as soon as the user stops on the startup card (`clock` cancelled). The camera may have just
     /// been opened (another camera, a cold start), so the first frames often fail.
-    fn preflight(&mut self, show_preview: bool, need: usize, wait: Duration, clock: &crate::ball::TourClock) -> Result<(), String> {
+    fn preflight(&mut self, show_preview: bool, need: usize, deadline: Instant, clock: &crate::ball::TourClock) -> Result<(), String> {
         /// Each eye this many pixels across: facing the camera, both should be readable.
         const EYE_PX: f32 = 16.0;
         const LUMA: std::ops::RangeInclusive<f32> = 45.0..=225.0;
         const SLOW: Duration = Duration::from_millis(250);
-        if clock.cancelled() {
-            return Err(TOUR_STOPPED.into());
-        }
-        let mut run = Preflight::new(need, Instant::now() + wait);
+        let mut run = Preflight::new(need, deadline);
         let mut last = Instant::now();
         loop {
             let a = self.capture_before(false, true, run.deadline)?;
@@ -1599,8 +1611,11 @@ impl Worker {
     }
 
     /// A ball script (see `TourKind`), started with the ball's: one look every 150 ms, judged
-    /// exactly as live checks are (positions, quality gate, head-pose fallback).
-    fn tour(&mut self, index: u32, kind: TourKind, show_preview: bool, clock: &crate::ball::TourClock) -> Result<Msg, String> {
+    /// exactly as live checks are (positions, quality gate, head-pose fallback). Its preflight
+    /// deadline runs from when the worker takes it up, so opening the camera and loading the
+    /// models count against it. Those calls can't be interrupted: a stop during them is seen
+    /// straight after (the ball has already flown home, see `ball::Step::Abandoned`).
+    fn tour(&mut self, tour: u64, index: u32, kind: TourKind, show_preview: bool, clock: &crate::ball::TourClock) -> Result<Msg, String> {
         const STEP: Duration = Duration::from_millis(150);
         const FACE_WAIT: Duration = Duration::from_secs(15);
         /// Clear looks the re-centring needs, and how far off (monitor fractions) its median may
@@ -1608,23 +1623,23 @@ impl Worker {
         const ANCHOR_LOOKS: usize = 4;
         const RECALIBRATE: f32 = 0.25;
         const MAX_DRIFT: f32 = 0.12;
-        self.ensure(index)?;
         let anchor = kind == TourKind::Anchor;
+        let deadline = Instant::now() + if anchor { Duration::from_secs(6) } else { FACE_WAIT };
+        // A tour the user stopped while it waited in the queue never opens the camera.
+        startup_gate(clock.cancelled(), deadline, Instant::now())?;
         if anchor && !self.calibrations.iter().any(|c| c.map.is_some()) {
             return Err("Not calibrated for this camera.".into());
         }
+        self.ensure(index)?;
+        startup_gate(clock.cancelled(), deadline, Instant::now())?;
         let save = kind == TourKind::Calibrate;
-        if anchor {
-            self.preflight(show_preview, 3, Duration::from_secs(6), clock)?;
-        } else {
-            self.preflight(show_preview, 8, FACE_WAIT, clock)?;
-        }
+        self.preflight(show_preview, if anchor { 3 } else { 8 }, deadline, clock)?;
         // One clock with the ball: it holds at each new activity while the user reads it. A stop
         // that lands as the preflight passes still ends the tour before anything is sampled.
         if !clock.start_at(Instant::now()) {
             return Err(TOUR_STOPPED.into());
         }
-        self.send(Msg::TourStarted);
+        self.send(Msg::TourStarted(tour));
         let script = kind.script();
         let total = crate::ball::duration(script);
         let mut looks = Vec::with_capacity((total / STEP.as_secs_f32()) as usize + 1);
@@ -1700,10 +1715,14 @@ impl Worker {
             }
             std::thread::sleep((step_at + STEP).saturating_duration_since(Instant::now()));
         }
+        // Nothing of a stopped tour is applied here (re-centring, a calibration's reset).
+        if clock.cancelled() {
+            return Err(TOUR_STOPPED.into());
+        }
         Ok(match kind {
-            TourKind::Check => Msg::Checked { steps: check_report(script, &looks), error: None },
-            TourKind::Calibrate => Msg::Calibrated(self.finish_calibration(kept, &skipped, &checks)),
-            TourKind::Anchor => Msg::Anchored(if offsets.len() < ANCHOR_LOOKS {
+            TourKind::Check => Msg::Checked { tour, steps: check_report(script, &looks), error: None },
+            TourKind::Calibrate => Msg::Calibrated(tour, self.finish_calibration(kept, &skipped, &checks)),
+            TourKind::Anchor => Msg::Anchored(tour, if offsets.len() < ANCHOR_LOOKS {
                 Err(format!("Couldn't read your eyes on the ball ({}); tracking is left as it was.", skipped.why()))
             } else {
                 let measured = [0, 1].map(|k| crate::gaze_map::median(offsets.iter().map(|o| o[k]).collect()));
@@ -1946,14 +1965,14 @@ pub fn spawn(rx: Receiver<Cmd>, tx: Sender<Msg>, wake: Box<dyn Fn() + Send>, pre
                         next_monitor = Instant::now();
                         continue;
                     }
-                    Some(Cmd::Tour { camera, kind, clock }) => {
+                    Some(Cmd::Tour { tour, camera, kind, clock }) => {
                         camera_index = camera;
-                        let msg = match w.tour(camera, kind, previewing, &clock) {
+                        let msg = match w.tour(tour, camera, kind, previewing, &clock) {
                             Ok(msg) => msg,
                             Err(error) => match kind {
-                                TourKind::Calibrate => Msg::Calibrated(Err(error)),
-                                TourKind::Check => Msg::Checked { steps: Vec::new(), error: Some(error) },
-                                TourKind::Anchor => Msg::Anchored(Err(error)),
+                                TourKind::Calibrate => Msg::Calibrated(tour, Err(error)),
+                                TourKind::Check => Msg::Checked { tour, steps: Vec::new(), error: Some(error) },
+                                TourKind::Anchor => Msg::Anchored(tour, Err(error)),
                             },
                         };
                         w.send(msg);
@@ -2067,6 +2086,36 @@ mod tests {
             assert_eq!(run.judge(GOOD, false, at(ms)), None);
         }
         assert_eq!(run.judge(GOOD, false, at(500)), Some(Ok(())));
+    }
+
+    #[test]
+    fn preflight_deadline_is_strict_even_for_the_frame_that_would_pass_it() {
+        const GOOD: Option<Option<usize>> = Some(None);
+        const NO_FACE: Option<Option<usize>> = Some(Some(0));
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut run = Preflight::new(2, at(1_000));
+        assert_eq!(run.judge(NO_FACE, false, at(0)), None);
+        assert_eq!(run.judge(GOOD, false, at(900)), None);
+        // The second good frame in a row, but judged at the deadline: too late.
+        assert_eq!(run.judge(GOOD, false, at(1_000)), Some(Err(PREFLIGHT_ADVICE[0])));
+        // Just before the deadline it still passes.
+        let mut run = Preflight::new(2, at(1_000));
+        assert_eq!(run.judge(GOOD, false, at(900)), None);
+        assert_eq!(run.judge(GOOD, false, at(999)), Some(Ok(())));
+    }
+
+    #[test]
+    fn a_stopped_or_late_tour_goes_no_further_in_its_startup() {
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_secs(15);
+        assert_eq!(startup_gate(false, deadline, t0), Ok(()));
+        // Stopped while it waited behind other worker work, or while the camera opened.
+        assert_eq!(startup_gate(true, deadline, t0), Err(TOUR_STOPPED));
+        // Opening the camera and loading the models ate the whole preflight: no capture after.
+        assert_eq!(startup_gate(false, deadline, deadline), Err(STARTUP_SLOW));
+        // Stop wins over lateness, so the app reports what the user did.
+        assert_eq!(startup_gate(true, deadline, deadline + Duration::from_secs(60)), Err(TOUR_STOPPED));
     }
 
     #[test]

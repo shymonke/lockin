@@ -53,6 +53,23 @@ const CARD_W: f32 = 360.0;
 /// The startup card while the worker looks for a clear face. Preflight gives up on its own
 /// (15 s for calibration and checks, 6 s for re-centring) and says what was wrong.
 const STARTING: &str = "Sit facing the camera\nThe tour starts once the camera sees your face with both eyes clearly. If it can't, it stops by itself and says why.";
+/// Longest the startup card waits for the worker, whatever it is stuck on (a camera driver that
+/// never returns from opening): past the worker's own preflight limit and one stalled frame, so
+/// the worker's advice normally comes first.
+const START_MAX: f32 = 25.0;
+pub const START_TIMEOUT: &str = "The camera didn't respond; close other apps using it or pick another camera in Settings, then try again.";
+
+/// Whether the startup card gives up now, and why: the user stopped, or the worker has not
+/// started the tour within `START_MAX` seconds.
+fn startup_abandon(stopped: bool, waited: f32) -> Option<&'static str> {
+    if stopped {
+        Some(crate::vision::TOUR_STOPPED)
+    } else if waited >= START_MAX {
+        Some(START_TIMEOUT)
+    } else {
+        None
+    }
+}
 
 /// What a cue asks of the user.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -360,6 +377,9 @@ pub enum Step {
     Note(f32),
     /// Animation finished; the pill takes the window back.
     Finished,
+    /// The tour was given up here (Stop / Esc, or the worker never started it): the ball is
+    /// flying home without waiting for the worker, whose late result is to be ignored.
+    Abandoned(&'static str),
 }
 
 fn ease(t: f32) -> f32 {
@@ -427,6 +447,14 @@ impl Ball {
     /// The worker's tour clock started: the cues start now.
     pub fn sampling_started(&mut self) {
         self.started = true;
+    }
+
+    /// Give the tour up without the worker: it is told to stop (seen at its next check; a camera
+    /// still opening finishes first) and the ball goes home on the next frame.
+    fn abandon(&mut self, why: &'static str) -> Step {
+        self.clock.cancel();
+        self.done_sampling = true;
+        Step::Abandoned(why)
     }
 
     fn spot(&self, at: [f32; 2]) -> Pos2 {
@@ -585,9 +613,7 @@ impl Ball {
                 }
             }
             Stage::Starting => {
-                let stopping = self.clock.cancelled();
-                let say = if stopping { "Stopping…" } else { STARTING };
-                let look = Look { breathe: Some(breathe), say, gate: !stopping, proceed: false, ..Look::plain() };
+                let look = Look { breathe: Some(breathe), say: STARTING, gate: true, proceed: false, ..Look::plain() };
                 let card = self.show_at(ui, &p, self.first(), look);
                 if self.done_sampling {
                     // Stopped, or the camera or its preflight failed, before the tour began.
@@ -597,17 +623,24 @@ impl Ball {
                     self.release_input(ui, hwnd);
                     self.cued = None;
                     self.go(Stage::Tour);
-                } else if let Some(card) = card {
-                    let ball = Rect::from_center_size(self.local(ui, self.first()), Vec2::splat(R * 4.0));
-                    self.take_input(ui, hwnd, card.card.union(ball));
-                    let stop = ui.interact(card.stop, ui.scope_id().with("tour-start-stop"), Sense::click()).clicked();
-                    if stop || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                        // The worker's preflight sees this; its result sends the ball home.
-                        self.clock.cancel();
+                } else {
+                    let stop = match card {
+                        Some(card) => {
+                            let ball = Rect::from_center_size(self.local(ui, self.first()), Vec2::splat(R * 4.0));
+                            self.take_input(ui, hwnd, card.card.union(ball));
+                            let stop = ui.interact(card.stop, ui.scope_id().with("tour-start-stop"), Sense::click()).clicked();
+                            stop || ctx.input(|i| i.key_pressed(egui::Key::Escape))
+                        }
+                        None => {
+                            self.release_input(ui, hwnd);
+                            false
+                        }
+                    };
+                    // Home now, not when the worker answers: it may be stuck opening the camera.
+                    if let Some(why) = startup_abandon(stop, t) {
+                        out.push(self.abandon(why));
                         self.release_input(ui, hwnd);
                     }
-                } else {
-                    self.release_input(ui, hwnd);
                 }
             }
             Stage::Tour => {
@@ -653,8 +686,8 @@ impl Ball {
                                 let stop = ui.interact(card.stop, ui.scope_id().with("tour-stop"), Sense::click()).clicked();
                                 let (space, esc) = ctx.input(|i| (i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
                                 if stop || esc {
-                                    // The worker ends its tour; its result sends the ball home.
-                                    self.clock.cancel();
+                                    // Home now; the worker ends its tour at its next look.
+                                    out.push(self.abandon(crate::vision::TOUR_STOPPED));
                                     self.release_input(ui, hwnd);
                                 } else if proceed || space {
                                     self.clock.proceed();
@@ -907,6 +940,20 @@ mod tests {
         assert!(!clock.waiting_at(at(2.0)), "no instruction comes up");
         clock.proceed_at(at(3.0));
         assert_eq!(clock.now_at(at(60.0)), 0.0, "the script never moves");
+    }
+
+    #[test]
+    fn the_startup_card_leaves_on_stop_or_after_its_limit_without_the_worker() {
+        assert_eq!(startup_abandon(false, 0.0), None);
+        assert_eq!(startup_abandon(false, START_MAX - 0.1), None, "the worker's 15 s preflight answers first");
+        assert_eq!(startup_abandon(true, 0.5), Some(crate::vision::TOUR_STOPPED));
+        assert_eq!(startup_abandon(false, START_MAX), Some(START_TIMEOUT));
+        // Giving up tells the worker to stop: a tour still queued or opening the camera never
+        // starts its clock.
+        let mut ball = Ball::new(TOUR, Pos2::ZERO, Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0)), Vec2::ZERO, 1.0, Color32::BLACK, Color32::WHITE);
+        let clock = ball.clock();
+        assert!(matches!(ball.abandon(START_TIMEOUT), Step::Abandoned(START_TIMEOUT)));
+        assert!(clock.cancelled() && !clock.start_at(Instant::now()));
     }
 
     #[test]

@@ -630,9 +630,9 @@ impl Settings {
         });
     }
 
-    /// The camera `Camera::open(camera_index)` opens (it falls back to the first one).
+    /// The selected camera's name, or empty when its index is unavailable.
     pub fn camera_in_use<'a>(&self, cameras: &'a [String]) -> &'a str {
-        cameras.get(self.camera_index as usize).or(cameras.first()).map_or("", String::as_str)
+        cameras.get(self.camera_index as usize).map_or("", String::as_str)
     }
 
     /// Indices into `calibrations` of the positions calibrated with `camera`, in stored order.

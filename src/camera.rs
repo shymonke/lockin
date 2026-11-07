@@ -46,9 +46,9 @@ pub struct Frame {
 }
 
 pub struct Camera {
-    /// Kept so `Drop` can shut it down: releasing the reader alone leaves the device (and its
-    /// privacy light) running.
-    source: IMFMediaSource,
+    /// First field, so it is shut down before the reader is released: releasing the reader alone
+    /// leaves the device (and its privacy light) running.
+    _source: ShutdownOnDrop<IMFMediaSource>,
     reader: IMFSourceReader,
     reads: Receiver<ReadResult>,
     width: u32,
@@ -56,11 +56,39 @@ pub struct Camera {
     stride: i32,
 }
 
-impl Drop for Camera {
-    fn drop(&mut self) {
+/// Something that holds a device until shut down.
+trait Shutdown {
+    fn shutdown(&self);
+}
+
+impl Shutdown for IMFMediaSource {
+    fn shutdown(&self) {
         // SAFETY: the source is live; Shutdown is the documented way to release the device.
-        let _ = unsafe { self.source.Shutdown() };
+        let _ = unsafe { self.Shutdown() };
     }
+}
+
+/// Owns an activated source from the moment it is activated: if setting up the reader fails
+/// part way, the device is still shut down. Moved into `Camera` on success, so it shuts down
+/// exactly once either way.
+struct ShutdownOnDrop<S: Shutdown>(S);
+
+impl<S: Shutdown> Drop for ShutdownOnDrop<S> {
+    fn drop(&mut self) {
+        self.0.shutdown();
+    }
+}
+
+/// The device at `index` in the enumeration, never another one: opening a different camera than
+/// the one selected would judge the user against the wrong camera's calibration.
+fn selected<T>(devs: &[T], index: u32) -> Result<&T> {
+    devs.get(index as usize).ok_or_else(|| {
+        let msg = match devs.len() {
+            0 => "no camera is connected".to_string(),
+            n => format!("the selected camera (#{}) is not connected; {n} other camera(s) found, pick one in Settings", index + 1),
+        };
+        windows::core::Error::new(MF_E_NOT_FOUND, msg)
+    })
 }
 
 const STREAM: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
@@ -160,9 +188,9 @@ fn mode_rank(w: u32, h: u32, fps: Option<f32>) -> (bool, u8, i64, i32) {
 impl Camera {
     pub fn open(index: u32) -> Result<Camera> {
         let devs = devices()?;
-        let dev = devs.get(index as usize).or(devs.first()).ok_or_else(|| windows::core::Error::from(MF_E_NOT_FOUND))?;
+        let dev = selected(&devs, index)?;
         unsafe {
-            let source: IMFMediaSource = dev.ActivateObject()?;
+            let source = ShutdownOnDrop(dev.ActivateObject::<IMFMediaSource>()?);
             let mut attrs = None;
             MFCreateAttributes(&mut attrs, 3)?;
             let attrs = attrs.unwrap();
@@ -173,7 +201,7 @@ impl Camera {
             // The reader holds its own reference to the callback for as long as it lives.
             let callback: IMFSourceReaderCallback = ComObject::new(SourceReaderCallback { tx }).into_interface();
             attrs.SetUnknown(&MF_SOURCE_READER_ASYNC_CALLBACK, &callback)?;
-            let reader = MFCreateSourceReaderFromMediaSource(&source, &attrs)?;
+            let reader = MFCreateSourceReaderFromMediaSource(&source.0, &attrs)?;
 
             let mut best: Option<((bool, u8, i64, i32), IMFMediaType)> = None;
             let mut i = 0;
@@ -201,7 +229,7 @@ impl Camera {
             let cur = reader.GetCurrentMediaType(STREAM)?;
             let (width, height) = frame_size(&cur).unwrap_or((640, 480));
             let stride = cur.GetUINT32(&MF_MT_DEFAULT_STRIDE).map(|v| v as i32).unwrap_or(width as i32 * 4);
-            Ok(Camera { source, reader, reads, width, height, stride })
+            Ok(Camera { _source: source, reader, reads, width, height, stride })
         }
     }
 
@@ -279,7 +307,8 @@ impl Camera {
 
 #[cfg(test)]
 mod tests {
-    use super::mode_rank;
+    use super::{mode_rank, selected, Shutdown, ShutdownOnDrop};
+    use std::cell::Cell;
 
     fn pick(modes: &[(u32, u32, f32)]) -> (u32, u32, f32) {
         *modes.iter().max_by_key(|&&(w, h, fps)| mode_rank(w, h, Some(fps))).unwrap()
@@ -297,5 +326,44 @@ mod tests {
         assert_eq!(pick(&[(1024, 768, 12.0)]), (1024, 768, 12.0));
         // Old webcams: the largest of what there is.
         assert_eq!(pick(&[(320, 240, 30.0), (640, 480, 30.0), (1024, 576, 30.0)]), (1024, 576, 30.0));
+    }
+
+    #[test]
+    fn an_unplugged_selection_fails_instead_of_opening_another_camera() {
+        let devs = ["Webcam", "Camo"];
+        assert_eq!(*selected(&devs, 1).unwrap(), "Camo");
+        let e = selected(&devs, 2).unwrap_err();
+        assert_eq!(e.code(), windows::Win32::Media::MediaFoundation::MF_E_NOT_FOUND);
+        assert!(e.message().contains("#3"), "{}", e.message());
+        assert!(selected::<&str>(&[], 0).is_err());
+    }
+
+    struct Device<'a>(&'a Cell<u32>);
+
+    impl Shutdown for Device<'_> {
+        fn shutdown(&self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    /// `Camera::open`'s shape: activate, then fallible setup, then hand the source over.
+    fn open<'a>(shutdowns: &'a Cell<u32>, setup_fails: bool) -> Result<ShutdownOnDrop<Device<'a>>, ()> {
+        let source = ShutdownOnDrop(Device(shutdowns));
+        if setup_fails {
+            return Err(());
+        }
+        Ok(source)
+    }
+
+    #[test]
+    fn an_activated_source_is_shut_down_exactly_once_whether_setup_fails_or_not() {
+        let shutdowns = Cell::new(0);
+        assert!(open(&shutdowns, true).is_err());
+        assert_eq!(shutdowns.get(), 1, "failed setup releases the device");
+        let shutdowns = Cell::new(0);
+        let camera = open(&shutdowns, false).unwrap();
+        assert_eq!(shutdowns.get(), 0, "an open camera keeps it");
+        drop(camera);
+        assert_eq!(shutdowns.get(), 1, "closing releases it once");
     }
 }

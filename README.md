@@ -128,9 +128,14 @@ flowchart LR
   0. First a start check, before the clock, while the ball rests at the first spot with a card
      ("Sit facing the camera", Stop / Esc to cancel): one face with both eyes, eyes at least 16 px
      across, the face neither too dark nor washed out, and frames arriving steadily, for eight
-     frames in a row. Within 15 s, or the tour ends and the dialog says which of those failed (an
-     empty chair reads as no face). A camera that stops delivering a frame is closed at the
-     deadline and reopened on the next attempt. Nothing is sampled before the check passes.
+     frames in a row. Within 15 s of the worker taking the tour up (opening the camera and loading
+     the models count against it; a frame read after that is too late), or the tour ends and the
+     dialog says which of those failed (an empty chair reads as no face). A camera that stops
+     delivering a frame is closed at the deadline and reopened on the next attempt. Nothing is
+     sampled before the check passes. Stop / Esc sends the ball home at once, and so does the card
+     itself after 25 s if the camera never answers (a driver stuck opening it): the worker can't
+     interrupt a camera that is opening, so it stops at its next step, and anything it reports
+     about that tour afterwards is ignored. Stop on a later part's card also goes home at once.
   1. Sitting as usual: the middle, the four edges and the four corners (as near the bezel as the
      ball fits) with your head still; then, with the ball resting in the middle, tip your head
      toward the keyboard and back, and turn it slowly left and right (arrows either side), eyes on
@@ -174,7 +179,9 @@ flowchart LR
 - **Positions**: Settings → Camera lists the camera in use's positions (Forget one, or all).
   A camera without its own calibration goes by head pose until you calibrate it; switching cameras
   back and forth keeps each one's positions. Cameras are told apart, and the chosen one found again
-  when a phone camera or capture card changes the device order, by name. Positions saved before
+  when a phone camera or capture card changes the device order, by name. A selection past the end
+  of the device list (the chosen camera unplugged) is reported as unavailable instead of opening
+  the first camera, and its positions are kept for when it comes back. Positions saved before
   the screen map (calibration version 4) keep only their head pose until you calibrate again.
   Each position shows its sample counts, the fitted eye gains and the check score.
 - **Camera mode**: LockIn asks the camera for its largest mode 1280 to 1920 px wide at 15 fps or

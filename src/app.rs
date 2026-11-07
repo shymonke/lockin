@@ -56,11 +56,39 @@ pub struct CamView {
 /// The calibration tour in progress.
 #[derive(Default)]
 pub struct CalState {
-    /// From the button until the worker's result.
+    /// From the button until the worker's result, or until the ball gives up on it.
     pub tour: Option<TourKind>,
+    /// The current (or last) tour's number, sent with it to the worker and back on its messages:
+    /// a stopped tour's late messages carry an older one and are dropped.
+    pub id: u64,
     /// Waiting for the pill to fold into the ball (needs the egui context).
     pub ball_pending: bool,
     pub ball: Option<crate::ball::Ball>,
+}
+
+impl CalState {
+    /// A new tour, `false` (nothing started) while another one is running.
+    fn begin(&mut self, kind: TourKind) -> bool {
+        if self.tour.is_some() || self.ball.is_some() {
+            return false;
+        }
+        *self = CalState { tour: Some(kind), id: self.id.wrapping_add(1), ball_pending: true, ball: None };
+        true
+    }
+
+    /// The tour ended (result or error), or never got going: the ball flies home, or isn't made.
+    fn end(&mut self) {
+        if let Some(b) = self.ball.as_mut() {
+            b.sampling_done();
+        }
+        self.tour = None;
+        self.ball_pending = false;
+    }
+
+    /// A worker message about tour `tour` of `kind` belongs to the tour running now.
+    fn is_current(&self, tour: u64, kind: TourKind) -> bool {
+        self.tour == Some(kind) && self.id == tour
+    }
 }
 
 /// Phone link (see `crate::phone`).
@@ -374,39 +402,50 @@ impl App {
     /// starts once the ball reaches its first spot and the camera and models are ready. `false`
     /// while another one is running (nothing is started).
     pub fn start_tour(&mut self, kind: TourKind) -> bool {
-        if self.cal.tour.is_some() || self.cal.ball.is_some() {
-            return false;
-        }
-        self.cal = CalState { tour: Some(kind), ball_pending: true, ball: None };
-        true
+        self.cal.begin(kind)
     }
 
     /// A calibration tour's positions replace the camera in use's: sitting up, and leaning back
-    /// when it was captured.
-    fn save_tour(&mut self, t: vision::Toured) -> (Vec<&'static str>, Option<String>, Option<crate::config::CalScore>) {
+    /// when it was captured. Nothing is saved (or replaced) when the selected camera isn't in the
+    /// device list any more: its name is what the positions are kept under.
+    fn save_tour(&mut self, t: vision::Toured) -> Result<(Vec<&'static str>, Option<String>, Option<crate::config::CalScore>), String> {
         let score = t.upright.score.clone();
         let camera = self.camera_name();
+        if camera.is_empty() {
+            return Err("The selected camera is no longer listed; nothing was saved. Pick it in Settings, then calibrate again.".into());
+        }
         self.s.calibrations.retain(|c| c.camera != camera);
         for mut cal in std::iter::once(t.upright).chain(t.lean) {
             cal.camera.clone_from(&camera);
             self.s.calibrations.push(cal);
         }
         self.send_calibrations();
-        (crate::config::position_names(&self.s.camera_calibrations(&camera)), t.note, score)
+        Ok((crate::config::position_names(&self.s.camera_calibrations(&camera)), t.note, score))
     }
 
-    /// The tour ended (result or error), or never got going: the ball flies home, or isn't made.
     fn end_tour(&mut self) {
-        if let Some(b) = self.cal.ball.as_mut() {
-            b.sampling_done();
-        }
-        self.cal.tour = None;
-        self.cal.ball_pending = false;
+        self.cal.end();
     }
 
-    /// Name of the camera in use (empty with no camera).
+    /// A tour that ended without a result: why, where its result would have shown.
+    fn tour_failed(&mut self, kind: TourKind, why: String) {
+        match kind {
+            TourKind::Check => {
+                self.check = Some((Vec::new(), Some(why)));
+                self.check_done += 1;
+            }
+            TourKind::Calibrate => {
+                self.cal_result = Some(Err(why));
+                self.cal_done += 1;
+            }
+            TourKind::Anchor => self.anchor = Some(Err(why)),
+        }
+    }
+
+    /// Name of the camera `Camera::open(camera_index)` opens: empty when that one isn't connected
+    /// (it then fails rather than opening another), so no other camera's positions are used.
     fn camera_name(&self) -> String {
-        self.s.camera_in_use(&self.cam.cameras).to_string()
+        self.cam.cameras.get(self.s.camera_index as usize).cloned().unwrap_or_default()
     }
 
     /// The vision worker judges against the camera in use's positions only.
@@ -470,8 +509,16 @@ impl App {
             match step {
                 crate::ball::Step::StartSampling => {
                     if let Some(kind) = self.cal.tour {
-                        let _ = self.vision.send(vision::Cmd::Tour { camera: self.s.camera_index, kind, clock: clock.clone() });
+                        let _ = self.vision.send(vision::Cmd::Tour { tour: self.cal.id, camera: self.s.camera_index, kind, clock: clock.clone() });
                     }
+                }
+                crate::ball::Step::Abandoned(why) => {
+                    // The ball is already on its way home; whatever the worker sends about this
+                    // tour from now on is dropped (`CalState::is_current`).
+                    if let Some(kind) = self.cal.tour {
+                        self.tour_failed(kind, why.to_string());
+                    }
+                    self.end_tour();
                 }
                 crate::ball::Step::Note(freq) => {
                     let _ = self.audio.send(audio::Cmd::Note { freq, volume: self.s.volume });
@@ -528,7 +575,11 @@ impl App {
         }
         if new.camera_index != old.camera_index {
             self.cam.error = None;
-            self.s.camera_name = self.camera_name();
+            // Kept when the selection isn't connected, so it is picked again when it comes back.
+            let name = self.camera_name();
+            if !name.is_empty() {
+                self.s.camera_name = name;
+            }
             self.send_calibrations();
         }
         if new.keybinds != old.keybinds {
@@ -775,25 +826,25 @@ impl App {
                         }
                     }
                 }
-                vision::Msg::Calibrated(result) => {
-                    // A late result after the tour was abandoned is dropped.
-                    if self.cal.tour != Some(TourKind::Calibrate) {
+                vision::Msg::Calibrated(tour, result) => {
+                    // A late result of a tour already given up (stopped, timed out) is dropped.
+                    if !self.cal.is_current(tour, TourKind::Calibrate) {
                         continue;
                     }
                     self.end_tour();
                     self.cal_done += 1;
-                    self.cal_result = Some(result.map(|t| self.save_tour(t)));
+                    self.cal_result = Some(result.and_then(|t| self.save_tour(t)));
                 }
-                vision::Msg::Checked { steps, error } => {
-                    if self.cal.tour != Some(TourKind::Check) {
+                vision::Msg::Checked { tour, steps, error } => {
+                    if !self.cal.is_current(tour, TourKind::Check) {
                         continue;
                     }
                     self.end_tour();
                     self.check = Some((steps, error));
                     self.check_done += 1;
                 }
-                vision::Msg::Anchored(result) => {
-                    if self.cal.tour != Some(TourKind::Anchor) {
+                vision::Msg::Anchored(tour, result) => {
+                    if !self.cal.is_current(tour, TourKind::Anchor) {
                         continue;
                     }
                     self.end_tour();
@@ -809,23 +860,16 @@ impl App {
                     self.anchor = Some(result);
                 }
                 // The worker's tour clock starts now: the ball's cues start with it.
-                vision::Msg::TourStarted => {
-                    if let Some(b) = self.cal.ball.as_mut() {
-                        b.sampling_started();
+                vision::Msg::TourStarted(tour) => {
+                    if self.cal.tour.is_some_and(|kind| self.cal.is_current(tour, kind)) {
+                        if let Some(b) = self.cal.ball.as_mut() {
+                            b.sampling_started();
+                        }
                     }
                 }
                 vision::Msg::Error(e) => {
-                    match self.cal.tour {
-                        Some(TourKind::Check) => {
-                            self.check = Some((Vec::new(), Some(e.clone())));
-                            self.check_done += 1;
-                        }
-                        Some(TourKind::Calibrate) => {
-                            self.cal_result = Some(Err(e.clone()));
-                            self.cal_done += 1;
-                        }
-                        Some(TourKind::Anchor) => self.anchor = Some(Err(e.clone())),
-                        None => {}
+                    if let Some(kind) = self.cal.tour {
+                        self.tour_failed(kind, e.clone());
                     }
                     self.end_tour();
                     self.cam.error = Some(e);
@@ -1048,5 +1092,29 @@ impl Reacts {
             launch_at_startup: s.launch_at_startup,
             phone: (s.phone_link, s.phone_link_port),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_given_up_tours_late_messages_never_reach_the_next_tour() {
+        let mut cal = CalState::default();
+        assert!(cal.begin(TourKind::Calibrate));
+        let first = cal.id;
+        assert!(!cal.begin(TourKind::Check), "one tour at a time");
+        assert!(cal.is_current(first, TourKind::Calibrate));
+        assert!(!cal.is_current(first, TourKind::Check));
+        // Stopped on the startup card (or the card's limit ran out) while the worker was still
+        // opening the camera: its result, or its `TourStarted`, comes in after.
+        cal.end();
+        assert!(!cal.is_current(first, TourKind::Calibrate), "nothing is saved from the stopped tour");
+        // A new tour of the same kind is under way when the old one's messages arrive.
+        assert!(cal.begin(TourKind::Calibrate));
+        assert_ne!(cal.id, first);
+        assert!(!cal.is_current(first, TourKind::Calibrate), "the old result doesn't end or fill the new tour");
+        assert!(cal.is_current(cal.id, TourKind::Calibrate));
     }
 }
