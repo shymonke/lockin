@@ -855,7 +855,6 @@ impl App {
             let finished = self.cal.finish(&m);
             match m {
                 vision::Msg::Obs { obs, face, eyes, gaze, l1_ms, l2 } => {
-                    self.cam.error = None;
                     self.cam.face = face;
                     self.cam.eyes = eyes;
                     self.cam.l1_ms = l1_ms;
@@ -913,10 +912,14 @@ impl App {
                         }
                     }
                 }
-                // Preview or monitoring status. A tour's own failure comes as its result, with
+                // Preview or monitoring status: a failure stays shown until the worker reports a
+                // capture that succeeded after it. A tour's own failure comes as its result, with
                 // its number (`CalState::finish`), so this never ends a tour.
                 vision::Msg::Error(e) => {
                     self.cam.error = Some(e);
+                }
+                vision::Msg::Recovered => {
+                    self.cam.error = None;
                 }
             }
         }

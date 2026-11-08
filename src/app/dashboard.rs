@@ -20,6 +20,7 @@ use settings::{held, mods_now, vk_of};
 use std::collections::VecDeque;
 use std::time::Instant;
 
+mod fit;
 mod layout;
 mod settings;
 mod stats;
@@ -104,6 +105,7 @@ pub struct Dash {
     /// Hidden while the calibration ball runs (the window stays, nothing is drawn).
     hidden: bool,
     raise: bool,
+    fit: fit::Fit,
     pub settings: Option<Section>,
     modal: Option<Modal>,
     /// `cal_done` / `check_done` when the tour was started from here: the result shows when it moves.
@@ -334,19 +336,27 @@ impl App {
         if !shown {
             return;
         }
-        let builder = ViewportBuilder::default()
-            .with_title(TITLE)
-            .with_inner_size([1180.0, 720.0])
-            .with_min_inner_size([560.0, 440.0])
-            .with_taskbar(false)
-            .with_active(true);
         let id = ViewportId::from_hash_of("dashboard");
         if std::mem::take(&mut self.dash.raise) {
+            self.dash.fit.shown();
             ctx.send_viewport_cmd_to(id, ViewportCommand::Visible(true));
             ctx.send_viewport_cmd_to(id, ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd_to(id, ViewportCommand::Focus);
         }
+        let fit_to = self.dash.fit.plan(TITLE);
+        // An ordinary window: it never stays above other apps (only the timer bar does).
+        let builder = ViewportBuilder::default()
+            .with_title(TITLE)
+            .with_inner_size([1180.0, 720.0])
+            .with_min_inner_size(self.dash.fit.min)
+            .with_window_level(egui::WindowLevel::Normal)
+            .with_taskbar(false)
+            .with_active(true);
         ctx.show_viewport_immediate(id, builder, |ui, _| self.dashboard_ui(ui));
+        // The viewport applied the builder's (lowered) minimum as its frame ended.
+        if let Some((hwnd, to)) = fit_to.filter(|_| self.dash.is_visible()) {
+            crate::bounds::place(hwnd, to);
+        }
     }
 
     fn dashboard_ui(&mut self, ui: &mut Ui) {

@@ -10,6 +10,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tract_onnx::prelude::*;
+mod status;
 
 static FACE_DETECTOR: &[u8] = include_bytes!("../models/face_detector.onnx");
 static MESH_MODEL: &[u8] = include_bytes!("../models/face_landmarks.onnx");
@@ -737,6 +738,8 @@ pub enum Msg {
     /// cues on this, so they and the labels share one clock.
     TourStarted(u64),
     Error(String),
+    /// The first preview/monitoring capture that succeeded after an `Error` (shown until then).
+    Recovered,
 }
 
 /// One look during Check tracking: when, what the engine said (as live checks would), and how
@@ -1400,18 +1403,17 @@ impl Worker {
         self.capture_before(run_l2, calibrating, Instant::now() + CAMERA_FRAME_WAIT)
     }
 
-    /// Capture no later than `deadline`. A timed-out async read cannot safely be reused, so close
-    /// its source now; `ensure` opens a fresh reader on the next attempt.
+    /// Capture no later than `deadline`. A failed or timed-out async read cannot safely be
+    /// reused, so close its source now; `ensure` opens a fresh reader on the next attempt.
     fn capture_before(&mut self, run_l2: bool, calibrating: bool, deadline: Instant) -> Result<Analysis, String> {
-        let grabbed = {
+        let read = {
             let (_, cam) = self.cam.as_mut().ok_or("camera closed")?;
             cam.grab_until(&mut self.frame, Some(deadline))
-                .map_err(|e| format!("Camera read failed: {}", e.message()))?
         };
-        if !grabbed {
+        if !matches!(read, Ok(true)) {
             self.track = None;
             self.cam = None;
-            return Err(SLOW_CAMERA_ADVICE.into());
+            return Err(read.map_or_else(|e| format!("Camera read failed: {}", e.message()), |_| SLOW_CAMERA_ADVICE.into()));
         }
         let t = Instant::now();
         let face_model = self.face.as_ref().unwrap();
@@ -1875,6 +1877,7 @@ pub fn spawn(rx: Receiver<Cmd>, tx: Sender<Msg>, wake: Box<dyn Fn() + Send>, pre
             // Label of the last emitted check: a change gets confirmed after FAST_SECS instead of a full interval.
             let mut last_gaze: Option<Gaze> = None;
             let mut gaze_changed = false;
+            let mut health = status::CameraStatus::default();
             loop {
                 let active = running.is_some() || previewing;
                 let deadline = match (running.is_some(), previewing) {
@@ -1992,6 +1995,9 @@ pub fn spawn(rx: Receiver<Cmd>, tx: Sender<Msg>, wake: Box<dyn Fn() + Send>, pre
                     .and_then(|_| w.capture(monitor_due && want_l2, false));
                 match res {
                     Ok(a) => {
+                        if let Some(m) = health.captured() {
+                            w.send(m);
+                        }
                         // While the main window previews, every analysed frame also feeds the
                         // policy: the work is already done, and the timer bar then keeps pace
                         // with the preview.
@@ -2012,7 +2018,7 @@ pub fn spawn(rx: Receiver<Cmd>, tx: Sender<Msg>, wake: Box<dyn Fn() + Send>, pre
                     }
                     Err(e) => {
                         w.cam = None;
-                        w.send(Msg::Error(e));
+                        w.send(health.failed(e));
                         next_monitor = Instant::now() + Duration::from_secs(10);
                         next_preview = Instant::now() + Duration::from_secs(2);
                         continue;

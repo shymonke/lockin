@@ -19,11 +19,11 @@ analysed in memory and never saved. The screen layer never captures pixels.
   (fully visible on hover) and fold delay; every theme has a dark outer rim and a light inner edge
   so it stays visible on light pages and dark ones. Double- or right-click opens the main window.
   Click-through (Settings → Timer bar, or a shortcut you bind) lets clicks pass to the window below
-  until you turn it off or restart LockIn. After a few idle seconds it folds into a ball drawn like
-  the LockIn mark: a clock ring that fills with the phase (green focus, blue break), a hand at its
-  end, and a centre that shows where you look during focus (blue screen, green book, amber away;
-  red on a blocked site or alarm). Settings → Timer bar → "Ball shows where you look" off keeps it
-  blue except for red, and "Clock around the ball" turns the ring and hand off. Folded, only the
+  until you turn it off or restart LockIn. After a few idle seconds it folds into a ball whose
+  centre shows where you look during focus (blue screen, green book,
+  amber away; red on a blocked site or alarm). Settings → Timer bar → "Ball shows where you look"
+  off keeps it blue except for red; "Clock around the ball" (off by default) adds a ring that fills
+  with the phase (green focus, blue break) and a hand at its end. Folded, only the
   ball takes the mouse: grab it and drag it straight away (right into a corner); click it, or rest
   the mouse on it for a moment, and it unfolds. Alerts unfold it too, and alert cards grow out of
   the ball. The bar and the ball always stay whole inside the work area of their monitor (the
@@ -38,7 +38,10 @@ analysed in memory and never saved. The screen layer never captures pixels.
   calculator, click-through (each with its current shortcut), Start with Windows (checked while
   on), Restart and Quit. LockIn has no taskbar button: closing or minimising the main window tucks
   it into the tray (and frees its memory).
-- **Main window** (Ctrl+Alt+O, which also brings the timer bar back): fits the window without
+- **Main window** (Ctrl+Alt+O, which also brings the timer bar back): an ordinary window, never
+  kept on top; each time it opens, its whole frame is shrunk and moved into the work area of its
+  monitor (taskbar left clear) when it would not fit, its minimum size lowered where a small or
+  high-DPI work area needs it. It fits the window without
   scrolling the page. On the right, today's tasks over the side ideas, full height, each list
   scrolling inside its own card under a fixed add row. On the left the session strip (clock, phase,
   start / step-away / skip, today's numbers): every part keeps its measured width, the numbers sit on
@@ -65,7 +68,10 @@ analysed in memory and never saved. The screen layer never captures pixels.
   cards grow to fit their text and scroll a body too long for the screen above their buttons.
   A short spotlight tour runs on first open and replays from the
   question mark. "Hide the camera picture" shows only the tracking lines (screen sharing). With the
-  camera off the preview stops too and the camera is released (its light goes out).
+  camera off the preview stops too and the camera is released (its light goes out). A camera
+  failure (it can't be opened or a read fails) is the red label above the picture until a frame
+  is read again: the camera is closed and reopened 2 s later (10 s when only a focus block is
+  watching), and the label clears with the first frame that comes through.
 - **Alert cards**: warnings, alarms and questions with painted cats (scuba cat and friends) or your
   own GIFs, plus a built-in or custom sound.
 - **Tasks** (Pomodoro style): one list for the day, each task with an estimate in pomodoros. The

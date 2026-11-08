@@ -399,7 +399,7 @@ impl Default for Settings {
             pill_opacity: 0.92,
             pill_fold: true,
             pill_fold_secs: 6,
-            pill_clock: true,
+            pill_clock: false,
             ball_gaze_colors: true,
             pill_theme: PillTheme::Glass,
             glow_effects: true,

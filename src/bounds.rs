@@ -9,10 +9,11 @@ use windows::Win32::Graphics::Gdi::{
     CreateRoundRectRgn, GetMonitorInfoW, MonitorFromRect, SetWindowRgn, HRGN, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumThreadWindows, GetCursorPos, GetSystemMetrics, GetWindowRect, GetWindowTextW, SetWindowPos, HWND_TOPMOST, SM_SWAPBUTTON,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    EnumThreadWindows, GetClientRect, GetCursorPos, GetSystemMetrics, GetWindowRect, GetWindowTextW, IsZoomed, SetWindowPos,
+    HWND_TOPMOST, SM_SWAPBUTTON, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
 };
 
 /// A rectangle in physical screen pixels (right/bottom exclusive).
@@ -44,6 +45,19 @@ impl Px {
 pub fn clamp(r: Px, area: Px) -> Px {
     let axis = |lo: i32, len: i32, min: i32, max: i32| if len >= max - min { min } else { lo.clamp(min, max - len) };
     r.at(axis(r.l, r.w(), area.l, area.r), axis(r.t, r.h(), area.t, area.b))
+}
+
+/// `r` shrunk to `area` where it is larger, then moved inside it as `clamp` does: whole in view.
+pub fn fit(r: Px, area: Px) -> Px {
+    clamp(Px::new(r.l, r.t, r.w().min(area.w()), r.h().min(area.h())), area)
+}
+
+/// Where a resizable window goes to have its whole outer `frame` inside `area` (see `fit`), and
+/// the smallest client size that allows it: `min`, lowered on an axis where the area minus the
+/// frame's decoration (`frame` less its `client` size: title bar, borders) leaves less room.
+pub fn fit_frame(frame: Px, client: (i32, i32), area: Px, min: (i32, i32)) -> (Px, (i32, i32)) {
+    let room = (area.w() - (frame.w() - client.0), area.h() - (frame.h() - client.1));
+    (fit(frame, area), (min.0.min(room.0), min.1.min(room.1)))
 }
 
 /// The folded ball, centre `c` and `radius`, kept whole inside `area`, and the pill-sized window
@@ -92,6 +106,28 @@ pub fn window_rect(hwnd: isize) -> Option<Px> {
 pub fn move_window(hwnd: isize, l: i32, t: i32) {
     // SAFETY: as above.
     let _ = unsafe { SetWindowPos(HWND(hwnd as *mut _), None, l, t, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
+}
+
+/// The window's outer frame, its client size (physical pixels) and its DPI scale (1.0 at 96 DPI,
+/// as winit and egui scale it); `None` while it is maximised (Windows owns that frame, a few
+/// pixels past the work area).
+pub fn frame(hwnd: isize) -> Option<(Px, (i32, i32), f32)> {
+    let h = HWND(hwnd as *mut _);
+    let mut c = RECT::default();
+    // SAFETY: queries on a window handle owned by this process, stack out-parameter.
+    unsafe {
+        if IsZoomed(h).as_bool() {
+            return None;
+        }
+        GetClientRect(h, &mut c).ok()?;
+        Some((window_rect(hwnd)?, (c.right, c.bottom), GetDpiForWindow(h) as f32 / 96.0))
+    }
+}
+
+/// Put the window's outer frame exactly at `r` without changing its z-order or activating it.
+pub fn place(hwnd: isize, r: Px) {
+    // SAFETY: as `move_window`.
+    let _ = unsafe { SetWindowPos(HWND(hwnd as *mut _), None, r.l, r.t, r.w(), r.h(), SWP_NOZORDER | SWP_NOACTIVATE) };
 }
 
 /// This thread's top-level window titled `title` (an egui viewport's window).
@@ -175,6 +211,36 @@ mod tests {
         assert_eq!(clamp(Px::new(-300, 1200, 831, 90), LEFT), Px::new(-831, 1150, 831, 90));
         // Larger than the area: pinned to its top-left.
         assert_eq!(clamp(Px::new(50, 50, 3000, 90), PRIMARY).l, 0);
+    }
+
+    #[test]
+    fn a_window_too_big_for_the_work_area_shrinks_into_it() {
+        // Taller than the work area and hanging below the taskbar: shrunk to its height, top on its top.
+        assert_eq!(fit(Px::new(100, 80, 1800, 1100), PRIMARY), Px::new(100, 0, 1800, 1032));
+        // Wider and taller: exactly the work area.
+        assert_eq!(fit(Px::new(-50, -50, 2500, 1500), PRIMARY), PRIMARY);
+        // Fits but sticks out: only moved, size kept.
+        assert_eq!(fit(Px::new(1500, 700, 800, 500), PRIMARY), Px::new(1120, 532, 800, 500));
+        // Already inside: untouched, so nothing is written to the window again.
+        let inside = Px::new(200, 100, 1200, 800);
+        assert_eq!(fit(inside, PRIMARY), inside);
+        // Negative coordinates on the left monitor.
+        assert_eq!(fit(Px::new(-2600, 1000, 1800, 1600), LEFT), Px::new(-2560, -200, 1800, 1440));
+    }
+
+    #[test]
+    fn a_small_high_dpi_work_area_lowers_the_minimum_so_the_frame_fits() {
+        // 1280×720 at 150 %: a 672 px tall work area, 45 px of title bar and 11 px of border each
+        // side; the usual 560×440 point minimum is 840×660 px, too tall for 672 − 56.
+        let area = Px::new(0, 0, 1280, 672);
+        let frame = Px::new(-11, 40, 1792, 1136);
+        let (to, min) = fit_frame(frame, (1770, 1080), area, (840, 660));
+        assert_eq!((to, min), (area, (840, 616)));
+        // The client left at that size is exactly the lowered minimum: Windows won't enlarge it.
+        assert_eq!(to.h() - (frame.h() - 1080), min.1);
+        // A roomy 1080p work area keeps the usual minimum and only shrinks the frame.
+        let (to, min) = fit_frame(Px::new(100, 80, 1792, 1136), (1770, 1080), PRIMARY, (840, 660));
+        assert_eq!((to, min), (Px::new(100, 0, 1792, 1032), (840, 660)));
     }
 
     #[test]
