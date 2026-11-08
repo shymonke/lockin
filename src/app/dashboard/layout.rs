@@ -142,7 +142,8 @@ impl App {
     }
 
     /// The camera card: the label and the calibration buttons on top, the picture (mirrored,
-    /// its own aspect, rounded like the card) with the tracking over it, the readout under it.
+    /// its own aspect, rounded like the card) with the tracking over it, the "Stats for nerds"
+    /// switch under it and, while that is on, the tracking numbers above the switch.
     fn stage_card(&mut self, ui: &mut Ui, rect: Rect) {
         self.target("stage", rect);
         let mut c = card_ui(ui, rect, 12.0);
@@ -193,9 +194,14 @@ impl App {
             FontId::proportional(15.0),
             theme::TEXT,
         );
-        // Readout lines at the bottom, one row each, cut short rather than wrapped.
-        let read = Rect::from_min_max(pos2(inner.left(), inner.bottom() - 34.0), inner.max);
-        let area = Rect::from_min_max(pos2(inner.left(), top.bottom() + 8.0), pos2(inner.right(), read.top() - 6.0));
+        // Under the picture: the "Stats for nerds" row, and while that is on (and the card has
+        // room to keep a usable picture) the numbers above it, one row each, cut short rather
+        // than wrapped.
+        let foot = Rect::from_min_max(pos2(inner.left(), inner.bottom() - 22.0), inner.max);
+        let want = self.s.stats_for_nerds;
+        let nerds = want && foot.top() - 6.0 - (top.bottom() + 8.0) >= 36.0 + 80.0;
+        let read = Rect::from_min_max(pos2(inner.left(), foot.top() - if nerds { 36.0 } else { 0.0 }), pos2(inner.right(), foot.top()));
+        let area = Rect::from_min_max(pos2(inner.left(), top.bottom() + 8.0), pos2(inner.right(), (read.top() - 6.0).max(top.bottom() + 8.0)));
         let [fw, fh] = self.dash.frame_size;
         let aspect = if fw > 0 && fh > 0 { fw as f32 / fh as f32 } else { 16.0 / 9.0 };
         let size = if area.width() / area.height().max(1.0) > aspect { vec2(area.height() * aspect, area.height()) } else { vec2(area.width(), area.width() / aspect) };
@@ -225,6 +231,14 @@ impl App {
                 p.text(img.center(), Align2::CENTER_CENTER, text, FontId::proportional(15.0), theme::MUTED);
             }
         }
+        let mut f = c.new_child(egui::UiBuilder::new().max_rect(foot).layout(Layout::left_to_right(Align::Center)));
+        let tip = if want { "Hide the tracking numbers" } else { "Show the tracking numbers: head and gaze angles, eyes found, check time, picture quality and why" };
+        f.toggle_value(&mut self.s.stats_for_nerds, RichText::new("Stats for nerds").size(12.0)).on_hover_text(tip);
+        let note = if want && !nerds { "Make the window taller to see them." } else if fresh { "" } else { "Frames stay in memory and are never saved." };
+        f.add(egui::Label::new(RichText::new(note).size(12.0).color(theme::MUTED)).truncate());
+        if !nerds {
+            return;
+        }
         let mut r = c.new_child(egui::UiBuilder::new().max_rect(read).layout(Layout::top_down(Align::Min)));
         r.spacing_mut().item_spacing.y = 2.0;
         match self.dash.overlay.as_ref().filter(|_| fresh) {
@@ -252,7 +266,7 @@ impl App {
                 r.add(egui::Label::new(RichText::new(format!("Why  {}", o.why.as_deref().unwrap_or(""))).size(12.0).color(theme::MUTED)).truncate());
             }
             None => {
-                r.add(egui::Label::new(RichText::new("Frames stay in memory and are never saved.").size(12.0).color(theme::MUTED)).truncate());
+                r.add(egui::Label::new(RichText::new("The numbers show while the camera is tracking.").size(12.0).color(theme::MUTED)).truncate());
             }
         }
     }

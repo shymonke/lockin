@@ -11,7 +11,7 @@
 - Night changes share one green checkpoint because 27 baseline clippy errors prevented earlier all-green commits; nothing pushed; dispatching stopped.
 - Home: normal non-topmost window; outer frame and minimum client size fit its monitor's work area, including decoration/DPI. Ball clock defaults off; saved choices stay. User visual check pending.
 - Camera banner: preview recovery previously left the error latched outside a focus block. First successful capture after failure now sends `Recovered`; failed reads close the reader. Physical-camera check pending.
-- Final parent verification: 139 tests, fast build and clippy passed; non-GUI geometry smoke passed 12 work-area/DPI scenarios. Incidental formatter churn removed. GUI/physical checks remain user-owned.
+- v0.1.3 parent verification: 139 tests, fast build, clippy (`-D warnings`) and release build passed. Extracted Windows ZIP executable loaded all embedded models and completed image diagnostics (exit 0) from outside the repo with isolated data. Earlier geometry smoke passed 12 work-area/DPI cases; GUI/physical checks remain user-owned.
 
 ## User status (Nov 8)
 - Glows: liked. Ball clock: optional, now off by default.
@@ -20,8 +20,10 @@
 - Perimeter (screen-edge) effects implemented; full selectable UI themes not added.
 
 ## Queue
-- Home bounds/stacking, clock default and camera banner: code checks passed; visual/physical checks remain with the user before publication.
-- Pill pause/start reportedly starts calibration: distinguish the default two-second block-start re-centring from a full multi-target tour before changing behavior (`ui.rs` → `toggle_timer`; `app.rs` starts `TourKind::Anchor`).
+- Ready for v0.1.3 publication: Home bounds/normal stacking, ball clock default off and camera recovery status; code gates passed, visual/physical checks remain user-owned.
+- Home now has a logo taskbar entry while visible; minimise/X destroys the viewport and removes its taskbar entry, leaving LockIn in the tray. Overlays remain taskbar-free; user visual check pending.
+- Camera "Stats for nerds": saved toggle, off by default, hides numeric diagnostics/Why and skips their formatting; status/errors/actions stay visible. Code gates passed; user visual check pending.
+- Timer transitions no longer start tracking tours: removed automatic block-start re-centring and its setting. Re-centre is explicit in Settings → Camera; Calibrate/Check remain explicit. Whether the original report included a full tour is unconfirmed; user interaction check pending.
 - Calibration animation smoothing: queued; preserve Space/click progression and directional look-away exits.
 - Cheap scout only for an independent unmapped issue; current timer/camera call sites are already located, so no extra paid scout dispatched.
 

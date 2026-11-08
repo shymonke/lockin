@@ -732,7 +732,7 @@ pub enum Msg {
         steps: Vec<CheckStep>,
         error: Option<String>,
     },
-    /// Focus-block re-centring `.0` finished.
+    /// Re-centring `.0` (Settings → Camera → Re-centre tracking) finished.
     Anchored(u64, Result<Anchor, String>),
     /// Tour `.0`'s clock starts now (camera open, its preflight passed): the ball starts its
     /// cues on this, so they and the labels share one clock.

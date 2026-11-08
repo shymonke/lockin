@@ -265,7 +265,7 @@ pub const TOUR: &[Cue] = &[
     cue(Act::Look, DOTS[0], 1.5, "Done"),
 ];
 
-/// The focus-block re-centring: two and a half seconds on the screen centre.
+/// Re-centring (Settings → Camera → Re-centre tracking): two and a half seconds on the screen centre.
 pub const ANCHOR: &[Cue] = &[step(Act::Look, DOTS[0], 2.6, "Re-centring tracking\nlook at the ball", "Centre", Expect::Screen)];
 
 /// Seconds a script runs.

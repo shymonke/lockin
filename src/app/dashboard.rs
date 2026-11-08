@@ -1,6 +1,6 @@
 //! Main window, drawn with egui in its own native window like the calculator and alert cards (it
-//! used to be a WebView2 page). It lives in the tray: closing or minimising it ends the window and
-//! gives its memory back; the tray icon, the timer bar's button or the shortcut open it again.
+//! used to be a WebView2 page). While open it has a taskbar button with the LockIn logo; closing or
+//! minimising it ends window and button (LockIn stays in the tray); tray, bar or shortcut reopen it.
 //!
 //! Layout: the live camera with the tracking drawn over it and the year's pomodoro heatmap on the
 //! left; the session clock, today's numbers, tasks and side ideas on the right (stacked below
@@ -344,13 +344,13 @@ impl App {
             ctx.send_viewport_cmd_to(id, ViewportCommand::Focus);
         }
         let fit_to = self.dash.fit.plan(TITLE);
-        // An ordinary window: it never stays above other apps (only the timer bar does).
+        // Never above other apps; unowned, so it gets a taskbar button (icon inherited from the root).
         let builder = ViewportBuilder::default()
             .with_title(TITLE)
             .with_inner_size([1180.0, 720.0])
             .with_min_inner_size(self.dash.fit.min)
             .with_window_level(egui::WindowLevel::Normal)
-            .with_taskbar(false)
+            .with_taskbar(true)
             .with_active(true);
         ctx.show_viewport_immediate(id, builder, |ui, _| self.dashboard_ui(ui));
         // The viewport applied the builder's (lowered) minimum as its frame ended.

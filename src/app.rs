@@ -159,8 +159,6 @@ pub struct App {
     last_stats_save: Instant,
     earned_seen: f64,
     block_clean: bool,
-    /// This focus block's re-centring has been started (or skipped): once per block.
-    block_anchored: bool,
     /// Last re-centring result, for the dashboard.
     anchor: Option<Result<vision::Anchor, String>>,
     cam_running: Option<(String, f64)>,
@@ -259,7 +257,6 @@ impl App {
             last_stats_save: Instant::now(),
             earned_seen: 0.0,
             block_clean: true,
-            block_anchored: false,
             anchor: None,
             cam_running: None,
             screen_running: false,
@@ -1001,16 +998,6 @@ impl App {
                 Event::BrbOverdue => self.raise_alarm(Kind::BrbOverdue, ctx),
             }
         }
-        // Re-centre tracking once per focus block, as it starts running; if a calibration or
-        // Check tracking is still on, as soon as it ends.
-        if self.pomo.phase != Phase::Focus || !self.pomo.started {
-            self.block_anchored = false;
-        } else if self.pomo.focusing() && !self.block_anchored {
-            let mapped = self.s.camera_calibrations(self.camera_in_use().as_deref()).iter().any(|c| c.map.is_some());
-            let wanted = self.s.recentre_each_block && self.s.camera_enabled && self.demo.is_none() && mapped;
-            self.block_anchored = !wanted || self.start_tour(TourKind::Anchor);
-        }
-        // After the re-centring above, so a block start that brings up the ball never pulses.
         let blocked = !self.s.glow_effects || self.calibrating();
         self.pulse.observe(Instant::now(), self.pomo.running, self.pomo.phase, blocked, crate::glow::system_animations);
         let earned = self.pomo.earned_secs - self.earned_seen;

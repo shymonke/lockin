@@ -266,9 +266,6 @@ pub struct Settings {
     /// Looking down below the screen counts as the book or desk, never as looking away, whichever
     /// way the head turns; the phone check (while `phone_detection` is on) is what catches a phone.
     pub down_is_book: bool,
-    /// At the start of each focus block the ball shows for two seconds at the screen centre and
-    /// the screen map is re-centred on where the eyes read (`vision::Worker::anchor`).
-    pub recentre_each_block: bool,
     /// Phone link: answer phone automations (iOS Shortcuts, MacroDroid) on the local network.
     pub phone_link: bool,
     pub phone_link_port: u16,
@@ -285,6 +282,8 @@ pub struct Settings {
     pub hide_camera_image: bool,
     /// Dashboard preview draws the whole face mesh; off draws only the eye outlines and irises.
     pub preview_mesh: bool,
+    /// The camera card's "Stats for nerds": the tracking numbers and the why under the picture.
+    pub stats_for_nerds: bool,
 
     // Screen layer
     pub screen_enabled: bool,
@@ -369,7 +368,6 @@ impl Default for Settings {
             phone_detection: true,
             phone_check_secs: 45,
             down_is_book: true,
-            recentre_each_block: true,
             phone_link: false,
             phone_link_port: 8787,
             phone_link_key: String::new(),
@@ -377,6 +375,7 @@ impl Default for Settings {
             calibration: None,
             hide_camera_image: false,
             preview_mesh: false,
+            stats_for_nerds: false,
 
             screen_enabled: true,
             blocked_sites: s(&["x.com", "twitter.com", "instagram.com", "tiktok.com", "facebook.com"]),

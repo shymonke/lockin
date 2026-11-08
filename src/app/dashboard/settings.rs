@@ -5,6 +5,7 @@ use crate::app::App;
 use crate::config::{CameraMode, Meme, PillTheme, Sound};
 use crate::hotkeys::{self, Binding, Hotkey};
 use crate::theme::{self, strong};
+use crate::vision::TourKind;
 use super::{Section, Modal, pct, heading, help, primary, secondary};
 use super::layout::card_ui;
 use eframe::egui::{self, pos2, vec2, Align, Color32, CornerRadius, Key, Layout, Margin, Rect, RichText, Sense, Stroke, StrokeKind, Ui};
@@ -256,6 +257,7 @@ impl App {
         let slots = self.s.camera_slots(camera.as_deref());
         let mine: Vec<&crate::config::Calibration> = slots.iter().map(|&k| &self.s.calibrations[k]).collect();
         let names = crate::config::position_names(mine.iter().copied());
+        let mapped = mine.iter().any(|c| c.map.is_some());
         let cals: Vec<_> = mine
             .iter()
             .map(|c| {
@@ -293,21 +295,6 @@ impl App {
                     }
                 });
             }
-            let anchor = match &self.anchor {
-                None => None,
-                Some(Err(e)) => Some(format!("Last re-centring: {e}")),
-                Some(Ok(a)) if a.recalibrate => Some("Last re-centring read your eyes too far from the centre ball to nudge: calibrate again.".into()),
-                Some(Ok(a)) => Some(format!(
-                    "Last re-centring: tracking shifted {} of the screen {} and {} {}.",
-                    pct(a.drift[0]),
-                    if a.drift[0] < 0.0 { "left" } else { "right" },
-                    pct(a.drift[1]),
-                    if a.drift[1] < 0.0 { "up" } else { "down" }
-                )),
-            };
-            if let Some(a) = anchor {
-                help(ui, &a);
-            }
             ui.horizontal_wrapped(|ui| {
                 if ui.add(primary(if cals.is_empty() { "Calibrate" } else { "Calibrate again" })).clicked() {
                     self.dash.settings = None;
@@ -338,11 +325,32 @@ impl App {
         }
         Self::group(ui, "Camera", "", |ui| {
             row(ui, "Camera in use", "", |ui| self.camera_picker(ui, "settings-camera"));
+            let r = ui
+                .add_enabled(mapped && !self.calibrating(), secondary("Re-centre tracking"))
+                .on_hover_text("The ball shows at the screen centre for two seconds; LockIn nudges its screen map to where your eyes read, or asks you to calibrate again if they read far off. Nothing is saved.")
+                .on_disabled_hover_text(if mapped { "Wait for the running tour to end" } else { "Calibrate this camera first" });
+            if r.clicked() {
+                self.start_tour(TourKind::Anchor);
+            }
+            let anchor = match &self.anchor {
+                None => None,
+                Some(Err(e)) => Some(format!("Last re-centring: {e}")),
+                Some(Ok(a)) if a.recalibrate => Some("Last re-centring read your eyes too far from the centre ball to nudge: calibrate again.".into()),
+                Some(Ok(a)) => Some(format!(
+                    "Last re-centring: tracking shifted {} of the screen {} and {} {}.",
+                    pct(a.drift[0]),
+                    if a.drift[0] < 0.0 { "left" } else { "right" },
+                    pct(a.drift[1]),
+                    if a.drift[1] < 0.0 { "up" } else { "down" }
+                )),
+            };
+            if let Some(a) = anchor {
+                help(ui, &a);
+            }
         });
         let s = &mut self.s;
         Self::group(ui, "How it decides", "LockIn maps where your eyes land on the monitor from your calibration (head turn and distance taken out), then checks the screen and your book region. It says “Checking…” instead of guessing when the picture is too dark, the eyes too small or the tracking unsteady, and needs consistent looks before “away”.", |ui| {
             switch(ui, "Looking down counts as my book", "Any look below the screen is the book or desk, never looking away, whichever way your head turns. A phone the camera can see is still caught by the phone check.", &mut s.down_is_book);
-            switch(ui, "Re-centre tracking when a focus block starts", "The ball shows at the screen centre for two seconds; LockIn nudges its screen map to where your eyes read, or asks you to calibrate again if they read far off.", &mut s.recentre_each_block);
         });
         Self::group(ui, "When to check", "", |ui| {
             switch(ui, "Use the camera during focus blocks", "", &mut s.camera_enabled);

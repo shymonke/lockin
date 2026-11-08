@@ -36,8 +36,10 @@ analysed in memory and never saved. The screen layer never captures pixels.
   bar → "Glow effects" off draws the plain bar and ball and never shows the edge glow.
 - **Tray icon**: click opens the main window; right-click for start/pause, step away, the
   calculator, click-through (each with its current shortcut), Start with Windows (checked while
-  on), Restart and Quit. LockIn has no taskbar button: closing or minimising the main window tucks
-  it into the tray (and frees its memory).
+  on), Restart and Quit. Only the main window has a taskbar button (the LockIn logo), and only
+  while it is open: closing or minimising it removes the button and tucks LockIn into the tray
+  (freeing the window's memory); opening it again brings back one button. The timer bar, ball,
+  glows, calibration, alerts and calculator never appear on the taskbar.
 - **Main window** (Ctrl+Alt+O, which also brings the timer bar back): an ordinary window, never
   kept on top; each time it opens, its whole frame is shrunk and moved into the work area of its
   monitor (taskbar left clear) when it would not fit, its minimum size lowered where a small or
@@ -51,8 +53,9 @@ analysed in memory and never saved. The screen layer never captures pixels.
   cropped, rounded corners) with the tracking drawn over it — eye outlines, irises, a gaze arrow;
   Settings → Camera → "Show the full face mesh" adds the 478 mesh points (off by default) — its
   plain-language label ("Looking at your book", 87 %, or "Not sure: the picture is too unclear")
-  and Calibrate / Check tracking above it and a one-line readout (head, gaze, eye widths, check
-  time, tracking quality, why) below, then the year's pomodoro heatmap. Below 860 px wide the cards
+  and Calibrate / Check tracking above it, and below it a "Stats for nerds" switch (off by default,
+  remembered) that adds a one-line readout (head, gaze, eye widths, check time, tracking quality,
+  why), then the year's pomodoro heatmap. Below 860 px wide the cards
   stack and the page scrolls. Settings replace the home view, with every section (Session, Camera,
   Sites, Phone, Penalties, Alerts, Timer bar, Shortcuts) listed down the side; in a narrow window
   the sections wrap into rows above the settings, so none is ever hidden behind a sideways scroll.
@@ -193,8 +196,8 @@ flowchart LR
   out, with a note; its screen looks feed the map only when they cover 4 of its 5 spots.
   The camera stays on through the tour. Redo it when you move the laptop. Uncalibrated, LockIn
   falls back to head pose.
-- **Re-centring** (Settings → Camera → "Re-centre tracking when a focus block starts", on by
-  default): when a focus block starts running, the ball shows at the middle of the screen for
+- **Re-centring** (Settings → Camera → "Re-centre tracking", needs a calibration for the camera in
+  use; never automatic, the timer never starts it): the ball shows at the middle of the screen for
   about two seconds. Where your eyes read it against where it is (the median of the clear looks)
   moves the screen map half way there, at most 12 % of the screen each way, for the rest of the
   session; read more than 25 % off, nothing changes and a card asks you to calibrate again.
@@ -265,7 +268,8 @@ flowchart LR
   trimmed: the gaze angles come from its iris and eyelid points, computed in one pass. Each check
   uses the frame the camera just captured: the reader queues about three frames, so LockIn reads
   past the queued ones (otherwise checks would see ~100 ms old frames).
-  The main window's readout shows the live gaze yaw and pitch, each eye's width in pixels, under
+  The main window's readout (camera card, "Stats for nerds") shows the live gaze yaw and pitch,
+  each eye's width in pixels, under
   Check this frame's time plus the 5th–95th percentile range of the last ~3 s, and under Why what
   decided the label (on the screen, book region, desk, below the screen, margins outside, blink,
   eyes too small), where on the screen the map put the look (and whether it was re-centred), the
