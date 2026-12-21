@@ -343,17 +343,17 @@ impl Default for Settings {
             brb_auto_resume: false,
             daily_goal_min: 120,
 
-            penalty_add_time: true,
+            penalty_add_time: false,
             penalty_add_secs: 60,
             penalty_escalate: true,
             penalty_max_add_secs: 300,
-            penalty_pause_timer: true,
+            penalty_pause_timer: false,
             penalty_score: true,
             penalty_score_points: 5,
             penalty_reset_streak: true,
             penalty_brb_overdue: true,
 
-            camera_enabled: true,
+            camera_enabled: false,
             camera_index: 0,
             camera_id: String::new(),
             camera_name: String::new(),
@@ -377,7 +377,7 @@ impl Default for Settings {
             preview_mesh: false,
             stats_for_nerds: false,
 
-            screen_enabled: true,
+            screen_enabled: false,
             blocked_sites: s(&["x.com", "twitter.com", "instagram.com", "tiktok.com", "facebook.com"]),
             ask_sites: s(&["youtube.com", "reddit.com"]),
             allowed_sites: Vec::new(),
@@ -412,6 +412,15 @@ impl Default for Settings {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
+pub struct AwayEvent {
+    pub start_unix: u64,
+    pub end_unix: Option<u64>,
+    pub seconds: u64,
+    pub closed_by: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Day {
     pub date: String,
     pub focus_secs: u64,
@@ -419,6 +428,8 @@ pub struct Day {
     pub warnings: u32,
     pub distractions: u32,
     pub score_lost: u32,
+    /// Timestamped confirmed absences; an interrupted process leaves the end unknown.
+    pub away_events: Vec<AwayEvent>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -463,7 +474,7 @@ fn local_now_secs() -> i64 {
     utc + local_offset_secs()
 }
 
-fn local_offset_secs() -> i64 {
+pub(crate) fn local_offset_secs() -> i64 {
     use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
     let mut tz = TIME_ZONE_INFORMATION::default();
     // SAFETY: plain out-parameter call.
@@ -505,8 +516,8 @@ pub fn data_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("LOCKIN_DATA_DIR") {
         return PathBuf::from(dir);
     }
-    let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    base.join("LockIn")
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    base.join("LockIn-Away")
 }
 
 /// What `load` could not read whole or had to leave alone, for a notice in the app (`take_load_note`).

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod away;
 mod audio;
 mod autostart;
 mod bounds;
@@ -62,6 +63,27 @@ impl eframe::App for app::App {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str)==Some("--self-test-away") {
+        // Same presence gate and timer used by the GUI; no camera, filesystem or network.
+        let s=config::Settings::default();
+        let mut p=pomodoro::Pomodoro::new(&s);
+        let mut g=away::Gate::default();
+        p.toggle(); let mut events=0;
+        for t in 0..=24 {
+            p.tick(if t==0 || g.active() {0.0} else {1.0},&s);
+            let before=g.active();
+            match t {
+                1 => g.sample(t as f64,false,Some(true)), // seated, no face
+                5|8|11|14|17 => g.sample(t as f64,false,Some(false)),
+                18 => { assert_eq!(g.elapsed(18.0),10);g.sample(18.0,true,None); },
+                _=>{}
+            }
+            if g.active() && !before {events+=1;}
+        }
+        assert_eq!(events,1); assert_eq!(p.earned_secs,14.0);
+        assert_eq!(p.remaining,s.focus_min as f64*60.0-14.0);
+        return;
+    }
     let diagnosed = match args.get(1).map(String::as_str) {
         Some("--diag") if args.get(2).map(String::as_str) == Some("--watch") => {
             Some(diag_watch(args.get(3).and_then(|s| s.parse().ok()).unwrap_or(20.0)))

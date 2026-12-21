@@ -159,14 +159,15 @@ impl App {
                     Some("screen") => ("Looking at your screen", theme::GAZE),
                     Some("book") => ("Looking at your book", theme::FOCUS),
                     Some("away") => ("Looking away", theme::CAUTION),
-                    Some("absent") => ("No one at the desk", theme::ALERT),
+                    Some("absent") => ("No face detected", theme::CAUTION),
                     Some("checking") if o.low_quality => ("Not sure: the picture is too unclear", theme::MUTED),
                     Some("checking") => ("Checking…", theme::MUTED),
                     _ => ("Reading your position", theme::MUTED),
                 };
                 let conf = match o.label.as_deref() {
                     Some("absent") | Some("checking") | None => String::new(),
-                    _ if o.confidence > 0.0 => pct(o.confidence),
+                    _ if (o.why.is_none() || o.why.as_deref().is_some_and(|s|s.starts_with("Not calibrated; head pose"))) && (o.confidence == 0.45 || o.confidence == 0.35) => "head estimate".into(),
+                    _ if o.confidence > 0.0 => format!("{} confidence",pct(o.confidence)),
                     _ => String::new(),
                 };
                 (t.to_string(), c, conf)

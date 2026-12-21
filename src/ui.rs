@@ -298,6 +298,7 @@ impl App {
                 (theme::BREAK, format!("Back in {}", mmss(left)))
             };
         }
+        if self.away.active() { return (theme::CAUTION, "Away: timer paused".into()); }
         if self.alarm_active() {
             return (theme::ALERT, if brain { "Not locked in".into() } else { "Distracted".into() });
         }

@@ -1480,7 +1480,10 @@ impl Worker {
             *used = Instant::now();
             let t = Instant::now();
             let o = model.detect(&self.frame).map_err(|e| e.to_string())?;
-            obs.person = Some(o.person >= PERSON_MIN || face.is_some());
+            obs.person = if o.person >= PERSON_MIN || face.is_some() { Some(true) } else {
+                let [mean, spread] = face_stats(&self.frame, [0.,0.,1.,1.]);
+                ((22.0..=242.0).contains(&mean) && spread >= 5.0).then_some(false)
+            };
             obs.phone = Some(o.phone >= PHONE_MIN);
             self.last_objects = Some(o);
             l2 = Some((o, t.elapsed().as_secs_f32() * 1000.0));

@@ -5,7 +5,12 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/brand/app.rc");
     println!("cargo:rerun-if-changed=assets/brand/lockin.ico");
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        let resource = out.join("lockin-icon.res");
+        let status = std::process::Command::new("rc.exe").args(["/nologo", "/i", "assets/brand", "/fo"]).arg(&resource).arg("assets/brand/app.rc").status().expect("run Windows SDK rc.exe");
+        assert!(status.success(), "icon compilation failed");
+        println!("cargo:rustc-link-arg={}", resource.display());
+    } else if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let resource = out.join("lockin-icon.o");
         let status = std::process::Command::new("windres")
             .args([

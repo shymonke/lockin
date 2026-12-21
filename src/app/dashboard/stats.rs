@@ -209,6 +209,7 @@ impl App {
         let phase = match self.pomo.brb {
             Some(left) if left >= 0.0 => format!("Away, back in {}", mmss(left)),
             Some(left) => format!("Away {} too long", mmss(-left)),
+            None if focus && self.away.active() => "Away: paused".into(),
             None if focus && self.pomo.distracted_hold => "Focus, paused while distracted".into(),
             None if focus => "Focus".into(),
             None if self.pomo.phase == Phase::LongBreak => "Long break".into(),
@@ -237,6 +238,12 @@ impl App {
         let value = |v: &str| width(v, strong(16.0));
         let label = |k: &str| width(k, FontId::proportional(11.5));
         let mut stats = vec![(format!("{} of {}", mins(focus_secs), mins(goal as u64 * 60)), "focused today")];
+        let date=crate::config::today_string();
+        let live=self.away.elapsed(self.now());
+        let events=&self.stats.today().away_events;
+        let mut total=events.iter().map(|e|e.seconds).sum::<u64>();
+        if self.away.active() && events.last().is_some_and(|e| e.end_unix.is_none() && crate::config::local_day_of(e.start_unix)==date) {total+=live;}
+        stats.push((format!("{} ({})",mmss(total as f64),events.len()), "away today"));
         stats.push((score.to_string(), "score"));
         stats.push((self.stats.clean_streak.to_string(), "clean in a row"));
         stats.push((distractions.to_string(), "distractions"));
@@ -324,6 +331,20 @@ impl App {
                 p.text(pos2(r.left(), mid + 14.0), Align2::LEFT_CENTER, *k, FontId::proportional(11.5), theme::MUTED);
             } else {
                 p.text(pos2(r.left(), mid - 8.0), Align2::LEFT_CENTER, v, strong(16.0), theme::TEXT);
+                if *k=="away today" {
+                    let live=self.away.elapsed(self.now());
+                    let active=self.away.active();
+                    c.interact(r,c.id().with("away-events"),Sense::hover()).on_hover_ui(|ui|{
+                        ui.strong("Recent away events (local time)");
+                        let events=&self.stats.today().away_events;
+                        if events.is_empty(){ ui.label("No confirmed absence today."); }
+                        let fmt=|t:u64| { let n=(t as i64+crate::config::local_offset_secs()).rem_euclid(86400);format!("{:02}:{:02}:{:02}",n/3600,n/60%60,n%60) };
+                        for (i,e) in events.iter().rev().take(12).enumerate() {
+                            let open=active && i==0 && e.end_unix.is_none();
+                            ui.label(format!("{} to {} | {} | {}", fmt(e.start_unix),e.end_unix.map(fmt).unwrap_or_else(|| if open {"now".into()} else {"unknown".into()}), mmss(if open {live as f64} else {e.seconds as f64}),if open {"away"} else {&e.closed_by}));
+                        }
+                    });
+                }
                 p.text(pos2(r.left(), mid + 11.0), Align2::LEFT_CENTER, *k, FontId::proportional(11.5), theme::MUTED);
             }
         }

@@ -147,6 +147,7 @@ pub struct App {
     pub stats: Stats,
     pub tasks: TaskStore,
     pub pomo: Pomodoro,
+    pub away: crate::away::Gate,
     pub policy: Policy,
     pub vision: Sender<vision::Cmd>,
     vision_rx: Receiver<vision::Msg>,
@@ -244,6 +245,7 @@ impl App {
             dirty_at: None,
             save_failures: Vec::new(),
             stats: Stats::load(),
+            away: Default::default(),
             tasks: TaskStore::load(),
             policy: Policy::default(),
             vision: vtx,
@@ -355,7 +357,39 @@ impl App {
 
     // ---------------------------------------------------------------- user intents
 
+    fn finish_absence(&mut self, end:f64, reason:&str) {
+        if self.away.active() {
+            let secs=self.away.elapsed(end);
+            if let Some(ev)=self.stats.days.iter_mut().rev().find_map(|d| d.away_events.last_mut()).filter(|e| e.end_unix.is_none()) {
+                ev.seconds=secs;
+                ev.end_unix=Some(ev.start_unix.saturating_add(secs));
+                ev.closed_by=reason.into();
+            }
+            self.saved("stats.json", self.stats.save());
+        }
+        self.away.reset();
+    }
+
+    fn presence_observation(&mut self, now:f64, obs:&crate::policy::CamObs) {
+        if obs.face.is_some() || obs.person == Some(true) {
+            self.finish_absence(now,"person detected");
+            return;
+        }
+        let before=self.away.active();
+        self.away.sample(now,false,obs.person);
+        if self.away.active() && !before {
+            self.stats.today().away_events.push(crate::config::AwayEvent {
+                start_unix:crate::tasks::now_secs(), closed_by:"end not recorded".into(), ..Default::default()
+            });
+            self.stats.today().distractions+=1;
+            self.tasks.add_distraction(); self.tasks.save();
+            self.block_clean=false;
+            self.saved("stats.json",self.stats.save());
+        }
+    }
+
     pub fn toggle_timer(&mut self) {
+        self.finish_absence(self.now(),"manual timer change");
         if self.pomo.running && self.alarm_active() {
             self.clear_alarm(false);
         }
@@ -363,12 +397,14 @@ impl App {
     }
 
     pub fn skip_phase(&mut self) {
+        self.finish_absence(self.now(),"session ended");
         self.clear_alarm(false);
         self.pomo.skip(&self.s);
         self.block_clean = true;
     }
 
     pub fn reset_timer(&mut self) {
+        self.finish_absence(self.now(),"session ended");
         self.clear_alarm(false);
         self.pomo.reset(&self.s);
         self.block_clean = true;
@@ -757,6 +793,8 @@ impl App {
                     }
                 }
             }
+            // Absence is timed independently; do not count a second event or add a penalty.
+            Action::Alarm(Kind::Absent) => {},
             Action::Alarm(kind) => self.raise_alarm(kind, ctx),
             Action::Ask(domain) => {
                 if !self.alarm_active() {
@@ -846,6 +884,15 @@ impl App {
             }
         }
 
+        let previous_hold = self.away.active();
+        let track = self.pomo.focusing() && self.s.camera_enabled && !self.calibrating() && self.demo.is_none();
+        if !track { self.finish_absence(now,"tracking stopped"); }
+        else if self.away.stale(now) {
+            let cutoff=self.away.last_verified(now);
+            if self.away.active() { self.pomo.running=false; }
+            self.finish_absence(cutoff,"signal lost; timer left paused");
+        }
+        let held_last=previous_hold;
         let mut actions = Vec::new();
         while let Ok(m) = self.vision_rx.try_recv() {
             // A late result of a tour already given up (stopped, timed out) is dropped.
@@ -861,6 +908,7 @@ impl App {
                     self.cam.gaze = gaze.map(|g| g.0);
                     self.cam.confidence = gaze.map_or(0.0, |g| g.1);
                     if self.policy_live && self.s.camera_enabled {
+                        if track { self.presence_observation(now, &obs); }
                         actions.extend(self.policy.on_camera(obs, now, &self.s));
                         self.cam.gaze = self.policy.gaze;
                     }
@@ -913,6 +961,9 @@ impl App {
                 // capture that succeeded after it. A tour's own failure comes as its result, with
                 // its number (`CalState::finish`), so this never ends a tour.
                 vision::Msg::Error(e) => {
+                    let cutoff=self.away.last_verified(now);
+                    if self.away.active() { self.pomo.running=false; }
+                    self.finish_absence(cutoff,"camera error");
                     self.cam.error = Some(e);
                 }
                 vision::Msg::Recovered => {
@@ -956,7 +1007,7 @@ impl App {
         // Pomodoro.
         let dt = self.last_tick.elapsed().as_secs_f64().min(5.0);
         self.last_tick = Instant::now();
-        for ev in self.pomo.tick(dt, &self.s) {
+        for ev in self.pomo.tick(if held_last { 0.0 } else { dt }, &self.s) {
             match ev {
                 Event::PhaseEnded(Phase::Focus) => {
                     let day = self.stats.today();
@@ -1100,6 +1151,7 @@ impl App {
     }
 
     pub fn shutdown(&mut self) {
+        self.finish_absence(self.now(),"session ended");
         self.pulse.cancel();
         let _ = self.vision.send(vision::Cmd::Quit);
         crate::tray::remove();
