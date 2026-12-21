@@ -21,6 +21,18 @@ try {
  $out=Join-Path ([IO.Path]::GetTempPath()) ('LockIn-Away-package-'+[guid]::NewGuid())
  New-Item -ItemType Directory -Path $out -ErrorAction Stop | Out-Null
  Copy-Item $exe,LICENSE,THIRD_PARTY_NOTICES.md,FORK-QUICKSTART.md -Destination $out
+ # Runtime DLLs from Visual Studio's designated Redistributable directory only,
+ # never from the OS directory, so a clean Windows x64 machine can start the program.
+ if((rustc -vV | Out-String) -match 'windows-msvc'){
+   $finder=Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'
+   if(!(Test-Path $finder)){throw 'Install Visual Studio C++ Redistributable components (vswhere was not found).'}
+   $vs=(& $finder -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+   $redist=Get-ChildItem (Join-Path $vs 'VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT\vcruntime140.dll') -File | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+   if(!$redist){throw 'Install the x64 VC Tools redistributable components.'}
+   Copy-Item $redist.FullName -Destination $out
+   $aux=Join-Path $redist.DirectoryName 'vcruntime140_1.dll'
+   if(Test-Path $aux){Copy-Item $aux -Destination $out}
+ }
  $models=New-Item -ItemType Directory (Join-Path $out 'models')
  Copy-Item -Path 'models\NOTICE.md','models\LICENSE*' -Destination $models.FullName
  $fonts=New-Item -ItemType Directory (Join-Path $out 'assets/fonts') -Force

@@ -9,3 +9,5 @@ Fork of shymonke/lockin, based on v0.1.3 (c25f38a). Local desktop software, not 
 
 ## Self-check, without camera access
 Run lockin.exe --self-test-away and check the process exit code (zero = pass). The synthetic session contains 24 seconds of wall time, one 10-second absence, and 14 seconds of focus. For a live check, spend 20 seconds in frame looking at your notes, step completely out of frame for half a minute, then return: the timer should freeze once and the interval should close once. The exact time depends on sampling.
+
+The MSVC build includes the Microsoft Visual C++ runtime from the Visual Studio x64 redistributable folder for app-local use. Those DLLs are Microsoft's components, not MIT-licensed project code.
