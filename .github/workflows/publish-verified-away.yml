@@ -1,0 +1,26 @@
+name: Publish verified LockIn Away portable release
+on:
+  push:
+    branches: [publish/away-v1]
+    paths: [.github/workflows/publish-verified-away.yml]
+permissions: {}
+jobs:
+  release:
+    if: github.repository == 'shreyan001/lockin'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Verify exact Windows package and publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: shreyan001/lockin
+        run: |
+          set -euo pipefail
+          file=LockIn-Away-Instant-Windows-x64.zip
+          curl --fail --silent --show-error --location --retry 2 -o "$file" "https://raw.githubusercontent.com/shreyan001/lockin/fe0b2aab4f47cc8d9a2389a9a2e519ac90d855b1/$file"
+          printf '%s  %s\n' 4608f38b13e095d44c46d49e8bafbd605425abdabe9418eb2df70efb1ed1e4eb "$file" > SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
+          gh release create v0.1.3-away.1 "$file" SHA256SUMS.txt --target 1e1b9986dafaab829b3088549487ee769584fd82 --title 'LockIn Away v0.1.3-away.1 (Windows x64)' --notes 'Unofficial Windows x64 build based on LockIn v0.1.3. Download the portable ZIP under Assets, extract it, quit the older copy from its tray, and open lockin.exe. Camera is opt-in. Focus pauses on the first usable sample with neither face nor body detected and resumes on return. Existing settings retain their sampling interval. Synthetic tests pass; real-world webcam accuracy and latency depend on hardware and lighting. Includes upstream licensing and third-party notices.'
