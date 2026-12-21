@@ -74,7 +74,7 @@ fn main() {
             let before=g.active();
             match t {
                 1 => g.sample(t as f64,false,Some(true)), // seated, no face
-                5|8|11|14|17 => g.sample(t as f64,false,Some(false)),
+                5|8|11|14|17 => {g.sample(t as f64,false,Some(false));assert!(g.active());},
                 18 => { ledger.end_away(g.elapsed(18.0), "person detected");g.sample(18.0,true,None); },
                 _=>{}
             }
@@ -84,9 +84,9 @@ fn main() {
         let saved:config::Stats=serde_json::from_str(&json).expect("load away ledger");
         let d=saved.days.last().expect("test day");
         assert_eq!(d.distractions,1); assert_eq!(d.away_events.len(),1);
-        let e=&d.away_events[0]; assert_eq!((e.start_unix,e.end_unix,e.seconds),(1008,Some(1018),10));
-        assert_eq!(e.closed_by,"person detected"); assert_eq!(p.earned_secs,14.0);
-        assert_eq!(p.remaining,s.focus_min as f64*60.0-14.0);
+        let e=&d.away_events[0]; assert_eq!((e.start_unix,e.end_unix,e.seconds),(1005,Some(1018),13));
+        assert_eq!(e.closed_by,"person detected"); assert_eq!(p.earned_secs,11.0);
+        assert_eq!(p.remaining,s.focus_min as f64*60.0-11.0);
         return;
     }
     let diagnosed = match args.get(1).map(String::as_str) {

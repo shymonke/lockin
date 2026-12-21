@@ -358,7 +358,7 @@ impl Default for Settings {
             camera_id: String::new(),
             camera_name: String::new(),
             camera_mode: CameraMode::Interval,
-            check_interval_secs: 3,
+            check_interval_secs: 1,
             absent_secs: 30,
             away_secs: 20,
             think_secs: 60,

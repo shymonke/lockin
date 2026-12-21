@@ -1399,13 +1399,13 @@ impl Worker {
     }
 
     /// `calibrating` runs the blendshape model too (see `MeshModel::detect`).
-    fn capture(&mut self, run_l2: bool, calibrating: bool) -> Result<Analysis, String> {
-        self.capture_before(run_l2, calibrating, Instant::now() + CAMERA_FRAME_WAIT)
+    fn capture(&mut self, run_l2: bool, check_presence: bool) -> Result<Analysis, String> {
+        self.capture_before(run_l2, false, check_presence, Instant::now() + CAMERA_FRAME_WAIT)
     }
 
     /// Capture no later than `deadline`. A failed or timed-out async read cannot safely be
     /// reused, so close its source now; `ensure` opens a fresh reader on the next attempt.
-    fn capture_before(&mut self, run_l2: bool, calibrating: bool, deadline: Instant) -> Result<Analysis, String> {
+    fn capture_before(&mut self, run_l2: bool, calibrating: bool, check_presence: bool, deadline: Instant) -> Result<Analysis, String> {
         let read = {
             let (_, cam) = self.cam.as_mut().ok_or("camera closed")?;
             cam.grab_until(&mut self.frame, Some(deadline))
@@ -1469,7 +1469,7 @@ impl Worker {
             ..Default::default()
         };
         let mut l2 = None;
-        if run_l2 {
+        if run_l2 || (check_presence && face.is_none()) {
             if self.obj.is_none() {
                 self.obj = Some((
                     ObjectModel::load().map_err(|e| format!("Object model failed: {e}"))?,
@@ -1607,7 +1607,7 @@ impl Worker {
     fn preflight(&mut self, show_preview: bool, need: usize, deadline: Instant, clock: &crate::ball::TourClock) -> Result<(), String> {
         let mut run = Preflight::new(need, deadline);
         loop {
-            let a = self.capture_before(false, true, run.deadline)?;
+            let a = self.capture_before(false, true, false, run.deadline)?;
             if show_preview {
                 self.preview(&a)?;
             }
@@ -1678,7 +1678,7 @@ impl Worker {
             let step_at = Instant::now();
             // Calibrating also reads the blendshapes, kept with the samples. A stalled camera
             // fails after `CAMERA_FRAME_WAIT`, not at the end of the tour.
-            let a = self.capture_before(false, save, Instant::now() + CAMERA_FRAME_WAIT)?;
+            let a = self.capture_before(false, save, false, Instant::now() + CAMERA_FRAME_WAIT)?;
             let waiting = clock.waiting();
             let t = clock.now();
             match (kind, labelled_at(script, t)) {
@@ -1995,7 +1995,7 @@ pub fn spawn(rx: Receiver<Cmd>, tx: Sender<Msg>, wake: Box<dyn Fn() + Send>, pre
                 let id = running.as_ref().map_or(camera_id.as_str(), |r| r.0.as_str());
                 let res = w
                     .ensure(id)
-                    .and_then(|_| w.capture(monitor_due && want_l2, false));
+                    .and_then(|_| w.capture(monitor_due && want_l2, monitor_due));
                 match res {
                     Ok(a) => {
                         if let Some(m) = health.captured() {

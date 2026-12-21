@@ -334,7 +334,7 @@ impl App {
                 if *k=="away today" {
                     let live=self.away.elapsed(self.now());
                     let active=self.away.active();
-                    c.interact(r,c.id().with("away-events"),Sense::hover()).on_hover_ui(|ui|{
+                    c.interact(r,c.scope_id().with("away-events"),Sense::hover()).on_hover_ui(|ui|{
                         ui.strong("Recent away events (local time)");
                         let events=&self.stats.today().away_events;
                         if events.is_empty(){ ui.label("No confirmed absence today."); }
