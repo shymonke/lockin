@@ -360,11 +360,7 @@ impl App {
     fn finish_absence(&mut self, end:f64, reason:&str) {
         if self.away.active() {
             let secs=self.away.elapsed(end);
-            if let Some(ev)=self.stats.days.iter_mut().rev().find_map(|d| d.away_events.last_mut()).filter(|e| e.end_unix.is_none()) {
-                ev.seconds=secs;
-                ev.end_unix=Some(ev.start_unix.saturating_add(secs));
-                ev.closed_by=reason.into();
-            }
+            self.stats.end_away(secs, reason);
             self.saved("stats.json", self.stats.save());
         }
         self.away.reset();
@@ -378,10 +374,7 @@ impl App {
         let before=self.away.active();
         self.away.sample(now,false,obs.person);
         if self.away.active() && !before {
-            self.stats.today().away_events.push(crate::config::AwayEvent {
-                start_unix:crate::tasks::now_secs(), closed_by:"end not recorded".into(), ..Default::default()
-            });
-            self.stats.today().distractions+=1;
+            self.stats.start_away(crate::tasks::now_secs());
             self.tasks.add_distraction(); self.tasks.save();
             self.block_clean=false;
             self.saved("stats.json",self.stats.save());

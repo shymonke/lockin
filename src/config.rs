@@ -453,6 +453,21 @@ impl Stats {
         }
         self.days.last_mut().unwrap()
     }
+    /// Called once, on transition into a confirmed physical absence.
+    pub fn start_away(&mut self, unix: u64) {
+        let day = self.today();
+        day.distractions = day.distractions.saturating_add(1);
+        day.away_events.push(AwayEvent { start_unix: unix, closed_by: "end not recorded".into(), ..Default::default() });
+    }
+
+    /// Keep an episode on its starting day even if today's dashboard has crossed midnight.
+    pub fn end_away(&mut self, seconds: u64, reason: &str) {
+        if let Some(e) = self.days.iter_mut().rev().find_map(|d| d.away_events.last_mut()).filter(|e| e.end_unix.is_none()) {
+            e.seconds = seconds;
+            e.end_unix = Some(e.start_unix.saturating_add(seconds));
+            e.closed_by = reason.to_owned();
+        }
+    }
     /// Today's score out of 100: focus progress towards the goal minus penalties.
     pub fn score(&mut self, goal_min: u32) -> u32 {
         let d = self.today();

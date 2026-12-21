@@ -18,7 +18,7 @@ try {
  $exe=Join-Path $target 'fast\lockin.exe'
  $test=Start-Process -FilePath $exe -ArgumentList '--self-test-away' -PassThru -Wait -WindowStyle Hidden
  if ($test.ExitCode -ne 0){throw "Camera-free smoke test failed."}
- $out=Join-Path (Get-Location) ('dist\LockIn-Away-'+(Get-Date -Format yyyyMMdd-HHmmss))
+ $out=Join-Path ([IO.Path]::GetTempPath()) ('LockIn-Away-package-'+[guid]::NewGuid())
  New-Item -ItemType Directory -Path $out -ErrorAction Stop | Out-Null
  Copy-Item $exe,LICENSE,THIRD_PARTY_NOTICES.md,FORK-QUICKSTART.md -Destination $out
  $models=New-Item -ItemType Directory (Join-Path $out 'models')
@@ -34,7 +34,7 @@ try {
     if($pkg.name -eq 'epaint_default_fonts'){$texts+=@(Get-ChildItem (Join-Path $dir 'fonts') -Filter '*.txt' -File)}
     if($texts){$d=New-Item -ItemType Directory (Join-Path $lic.FullName ($pkg.name+'-'+$pkg.version)); $texts | Copy-Item -Destination $d.FullName}
  }
- if(!$OutputZip){$OutputZip="$out.zip"}
+ if(!$OutputZip){$OutputZip=Join-Path (Split-Path -Parent (Get-Location).Path) ('LockIn-Away-Windows-x64-'+(Get-Date -Format yyyyMMdd-HHmmss)+'.zip')}
  if(Test-Path -LiteralPath $OutputZip){throw "Won't replace existing ZIP: $OutputZip"}
  Compress-Archive -Path "$out\*" -DestinationPath $OutputZip
  Write-Host "Extract and open lockin.exe: $OutputZip"

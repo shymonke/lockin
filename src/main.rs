@@ -68,19 +68,24 @@ fn main() {
         let s=config::Settings::default();
         let mut p=pomodoro::Pomodoro::new(&s);
         let mut g=away::Gate::default();
-        p.toggle(); let mut events=0;
+        p.toggle(); let mut ledger=config::Stats::default();
         for t in 0..=24 {
             p.tick(if t==0 || g.active() {0.0} else {1.0},&s);
             let before=g.active();
             match t {
                 1 => g.sample(t as f64,false,Some(true)), // seated, no face
                 5|8|11|14|17 => g.sample(t as f64,false,Some(false)),
-                18 => { assert_eq!(g.elapsed(18.0),10);g.sample(18.0,true,None); },
+                18 => { ledger.end_away(g.elapsed(18.0), "person detected");g.sample(18.0,true,None); },
                 _=>{}
             }
-            if g.active() && !before {events+=1;}
+            if g.active() && !before {ledger.start_away(1000+t);}
         }
-        assert_eq!(events,1); assert_eq!(p.earned_secs,14.0);
+        let json=serde_json::to_string(&ledger).expect("serialize away ledger");
+        let saved:config::Stats=serde_json::from_str(&json).expect("load away ledger");
+        let d=saved.days.last().expect("test day");
+        assert_eq!(d.distractions,1); assert_eq!(d.away_events.len(),1);
+        let e=&d.away_events[0]; assert_eq!((e.start_unix,e.end_unix,e.seconds),(1008,Some(1018),10));
+        assert_eq!(e.closed_by,"person detected"); assert_eq!(p.earned_secs,14.0);
         assert_eq!(p.remaining,s.focus_min as f64*60.0-14.0);
         return;
     }
